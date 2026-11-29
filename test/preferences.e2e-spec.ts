@@ -11,6 +11,7 @@ import { loadEnv } from '../src/config/env';
 import { DB, type Db } from '../src/db/db';
 import { personal_access_tokens, users } from '../src/db/schema';
 import { IMPERSONATION_DEVICE } from '../src/super/impersonation.controller';
+import { sessionIdOf } from './session-id';
 
 loadEnv();
 
@@ -55,7 +56,7 @@ describe('Account display preferences (e2e)', () => {
       ['teacher', teacher, 'e2e'],
     ] as const) {
       t[who] = await tokens.issue(user, device, [`role:${user.role}`]);
-      issued.push(BigInt(t[who].split('|')[0]));
+      issued.push(sessionIdOf(t[who]));
     }
   });
 

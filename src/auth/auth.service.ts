@@ -13,7 +13,7 @@ import type { SmsConfig } from '../integrations/integrations';
 import { ApiException, ValidationFailed } from '../common/http/api.exception';
 import { laravelValidate } from '../common/http/laravel-validator';
 import { toModel } from '../common/http/eloquent';
-import { abilitiesFor, Role } from '../common/roles';
+import { Role } from '../common/roles';
 import { resolveIndividualPlan, startTrial } from '../billing/trial';
 import { DB, type Db } from '../db/db';
 import { directSchoolId } from '../common/direct-school';
@@ -97,14 +97,18 @@ export class AuthService {
     return row;
   }
 
+  /**
+   * A new sign-in session. `token` (legacy's key) is the 15-minute access token; keep
+   * `refresh_token` to get a new pair from POST /auth/refresh (2026-11-29).
+   */
   private async session(user: users, device?: string) {
     const withSchool = await this.withSchool(user.id);
-    const token = await this.tokens.issue(
-      user,
-      device ?? 'api',
-      abilitiesFor(user.role),
-    );
-    return { user: userResource(withSchool), token, token_type: 'Bearer' };
+    const pair = await this.tokens.issueSession(user, device ?? 'api');
+    return {
+      user: userResource(withSchool),
+      token: pair.access_token,
+      ...pair,
+    };
   }
 
   async register(dto: RegisterDto) {

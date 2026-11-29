@@ -1377,6 +1377,14 @@ export const personal_access_tokens = pgTable(
     expires_at: timestamp('expires_at', { mode: 'date', precision: 0 }),
     created_at: timestamp('created_at', { mode: 'date', precision: 0 }),
     updated_at: timestamp('updated_at', { mode: 'date', precision: 0 }),
+    // not in legacy (2026-11-29): `refresh` rows are access/refresh sessions (the JWT's `sid`):
+    // `token` is the current refresh token's sha256; null kind = a long-lived bearer token.
+    kind: text('kind'),
+    // The refresh token replaced at the last rotation, its time, and the new one encrypted,
+    // so parallel refreshes with the old token within the grace window get the same new one.
+    previous_token: text('previous_token'),
+    rotated_at: timestamp('rotated_at', { mode: 'date', precision: 3 }),
+    grace_token: text('grace_token'),
   },
   (t) => [
     uniqueIndex('personal_access_tokens_token_unique').on(t.token),

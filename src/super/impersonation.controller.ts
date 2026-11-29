@@ -9,7 +9,7 @@ import { RateLimit } from '../common/decorators/rate-limit';
 import { ApiException } from '../common/http/api.exception';
 import { ok } from '../common/http/api-response';
 import { iso8601, modelNotFound, routeId } from '../common/http/laravel';
-import { abilitiesFor, Role } from '../common/roles';
+import { Role } from '../common/roles';
 import { DB, type Db } from '../db/db';
 import { users as usersTable } from '../db/schema';
 import type { users } from '../db/types';
@@ -57,13 +57,13 @@ export async function issueImpersonation(
       'impersonate_inactive',
     );
 
-  const token = await tokens.issue(
+  // A session that ends an hour after it starts, refreshes or not.
+  const pair = await tokens.issueSession(
     target,
     IMPERSONATION_DEVICE,
-    abilitiesFor(target.role),
     IMPERSONATION_TTL_MS,
   );
-  const tokenId = BigInt(token.split('|', 1)[0]);
+  const tokenId = BigInt(pair.refresh_token.split('.', 1)[0]);
   await audit.log(
     admin,
     client,
@@ -72,7 +72,8 @@ export async function issueImpersonation(
     { role: target.role, token_id: Number(tokenId) },
   );
   return {
-    token,
+    token: pair.access_token,
+    ...pair,
     user: userResource(target),
     expires_at: iso8601(new Date(Date.now() + IMPERSONATION_TTL_MS)),
   };

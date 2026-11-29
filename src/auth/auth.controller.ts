@@ -16,6 +16,7 @@ import {
   Public,
 } from '../common/decorators/auth.decorators';
 import { ok } from '../common/http/api-response';
+import { ApiException } from '../common/http/api.exception';
 import { LIMITS, RateLimit } from '../common/decorators/rate-limit';
 import { Client, type ClientInfo } from '../common/decorators/client.decorator';
 import { RateLimiter } from '../common/rate-limiter';
@@ -183,6 +184,31 @@ export class AuthController {
   @HttpCode(200)
   async redeemWebHandoff(@Body() body: unknown) {
     return ok(await this.handoff.redeem(body), 'Logged in.');
+  }
+
+  /**
+   * not in legacy (2026-11-29): a new access token (15 minutes) and a new refresh token
+   * for a refresh token. The role in it is the user's current one; a blocked or inactive
+   * account, or an ended session, gets 401 `session_expired` (sign in again).
+   */
+  @Public()
+  @RateLimit(120) // per IP: a school's users can share one address
+  @Post('refresh')
+  @HttpCode(200)
+  async refresh(@Body() body: unknown) {
+    const plain = (body as { refresh_token?: unknown } | null)?.refresh_token;
+    const sid =
+      typeof plain === 'string' ? /^(\d{1,19})\./.exec(plain)?.[1] : undefined;
+    // Per session as well: one token can't be hammered from many addresses.
+    if (sid) await this.limiter.hit('refresh', sid, 20, MINUTE);
+    const pair = await this.tokens.refresh(plain);
+    if (!pair)
+      throw new ApiException(
+        'Your session has ended. Please sign in again.',
+        401,
+        'session_expired',
+      );
+    return ok(pair);
   }
 
   @Get('me')

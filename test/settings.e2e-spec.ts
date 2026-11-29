@@ -15,6 +15,7 @@ import {
   schools,
   users,
 } from '../src/db/schema';
+import { sessionIdOf } from './session-id';
 
 loadEnv();
 
@@ -104,11 +105,11 @@ describe('Settings: sessions and institution (e2e)', () => {
     ).body.data as { id: number; current: boolean; device: string }[];
     expect(list).toHaveLength(2);
     expect(list.filter((s) => s.current)).toHaveLength(1);
-    const bId = Number(b.split('|')[0]);
+    const bId = Number(sessionIdOf(b));
     // Someone else's session can't be touched.
     const theirs = await issue('teacher', 'teacher');
     await http()
-      .delete(`/api/v1/auth/sessions/${theirs.split('|')[0]}`)
+      .delete(`/api/v1/auth/sessions/${sessionIdOf(theirs)}`)
       .set(bearer(a))
       .expect(404);
     await http().get('/api/v1/auth/sessions').set(bearer(theirs)).expect(200);

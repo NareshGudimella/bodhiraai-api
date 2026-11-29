@@ -74,8 +74,19 @@ describe('API contract (e2e)', () => {
         device: 'e2e',
       })
       .expect(200);
-    const { token } = (login.body as Envelope<{ token: string }>).data;
-    expect(token).toMatch(/^\d+\|\w{40}$/);
+    const { token, access_token, refresh_token, expires_in } = (
+      login.body as Envelope<{
+        token: string;
+        access_token: string;
+        refresh_token: string;
+        expires_in: number;
+      }>
+    ).data;
+    // 2026-11-29: a 15-minute access JWT (legacy's `token` key) and an opaque refresh token.
+    expect(token).toBe(access_token);
+    expect(token.split('.')).toHaveLength(3);
+    expect(refresh_token).toMatch(/^\d+\.[\w-]{43}$/);
+    expect(expires_in).toBe(900);
     const auth = { Authorization: `Bearer ${token}` };
 
     const me = await request(server)

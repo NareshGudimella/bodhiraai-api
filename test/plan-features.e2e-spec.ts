@@ -11,6 +11,7 @@ import { directSchoolId } from '../src/common/direct-school';
 import { loadEnv } from '../src/config/env';
 import { DB, type Db } from '../src/db/db';
 import { personal_access_tokens, subscriptions, users } from '../src/db/schema';
+import { sessionIdOf } from './session-id';
 
 loadEnv();
 
@@ -84,7 +85,7 @@ describe('Plan features (e2e)', () => {
   afterAll(async () => {
     if (db) {
       // Only the sessions this test issued (the demo student keeps its own).
-      const ids = Object.values(t).map((x) => BigInt(x.split('|')[0]));
+      const ids = Object.values(t).map(sessionIdOf);
       await db
         .delete(personal_access_tokens)
         .where(inArray(personal_access_tokens.id, ids));

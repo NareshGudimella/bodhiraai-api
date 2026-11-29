@@ -9,12 +9,13 @@ import { hkdfSync } from 'node:crypto';
  * - `file-urls`: HMAC key of signed private-file links (the edge Worker checks them);
  * - `proxy`: the X-Proxy-Secret the edge Worker and web server send;
  * - `video`: HMAC key of the lesson-video (HLS) playback tokens (API only).
+ * - `jwt` (2026-11-29): HMAC key of the 15-minute access tokens (API only).
  * The web app derives `proxy` and `file-urls` the same way (bodhiraai-ui
  * worker/app-secret.ts, src/lib/proxy-secret.ts). Changing APP_SECRET changes all
  * of them: set it everywhere at once and re-enter the panel's secrets.
  */
 export type KeyPurpose =
-  'settings' | 'file-urls' | 'proxy' | 'video' | 'upload';
+  'settings' | 'file-urls' | 'proxy' | 'video' | 'upload' | 'jwt';
 
 type Env = Record<string, string | undefined>;
 

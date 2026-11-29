@@ -141,6 +141,13 @@
       "when": 1795961811857,
       "tag": "0019_user_preferences",
       "breakpoints": true
+    },
+    {
+      "idx": 20,
+      "version": "7",
+      "when": 1795962891549,
+      "tag": "0020_refresh_sessions",
+      "breakpoints": true
     }
   ]
 }

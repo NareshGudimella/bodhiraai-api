@@ -28,6 +28,7 @@ import {
 } from '../src/db/schema';
 import type { users as User } from '../src/db/types';
 import { stubIntegrations } from './integrations';
+import { sessionIdOf } from './session-id';
 
 loadEnv();
 
@@ -92,7 +93,7 @@ describe('Security hardening (e2e)', () => {
   }
   const tokenFor = (u: User, device = 'android') =>
     tokens.issue(u, device, ['role:x']);
-  const tokenId = (plain: string) => BigInt(plain.split('|')[0]);
+  const tokenId = sessionIdOf;
 
   beforeAll(async () => {
     const moduleRef = await Test.createTestingModule({ imports: [AppModule] })
@@ -495,7 +496,10 @@ describe('Security hardening (e2e)', () => {
       await http().get('/api/v1/auth/me').set(bearer(t)).expect(200);
     });
 
-    it('expires web tokens at 30 days and mobile tokens at 90 idle days / 1 year', async () => {
+    // 2026-11-29: sessions (access JWT + refresh token). The session row decides: idle
+    // (web 30 days, mobile 90 since the last refresh) and an absolute end (web 90 days,
+    // mobile 1 year), checked on every request even while the access token is valid.
+    it('ends web sessions after 30 idle days / 90 days and mobile ones after 90 idle days / 1 year', async () => {
       const u = await mkUser('student');
       const web = await tokenFor(u, 'web');
       const handoff = await tokenFor(u, 'web-handoff');
@@ -512,9 +516,10 @@ describe('Security hardening (e2e)', () => {
           (r.expires_at!.getTime() - r.created_at!.getTime()) / DAY,
         );
       };
-      expect(ttl(web)).toBe(30);
-      expect(ttl(handoff)).toBe(30);
+      expect(ttl(web)).toBe(90);
+      expect(ttl(handoff)).toBe(90);
       expect(ttl(phone)).toBe(365);
+      expect(rows.every((r) => r.kind === 'refresh')).toBe(true);
 
       const age = (
         plain: string,
@@ -534,26 +539,22 @@ describe('Security hardening (e2e)', () => {
       const me = (plain: string) =>
         http().get('/api/v1/auth/me').set(bearer(plain));
 
-      // Web: the stored expires_at, then the 30-day age (even when expires_at is null, as legacy tokens are).
-      await age(web, 31, 0, new Date(Date.now() + DAY));
-      await me(web).expect(401);
-      await age(web, 29, 0, null);
+      // Web: 30 idle days, and the absolute end.
+      await age(web, 60, 29, new Date(Date.now() + DAY));
       await me(web).expect(200);
-      await age(web, 31, 0, null);
+      await age(web, 60, 31, new Date(Date.now() + DAY));
+      await me(web).expect(401);
+      await age(web, 89, 1, new Date(Date.now() - 1000));
       await me(web).expect(401);
 
-      // Mobile: sliding 90 days from last use...
-      await age(phone, 200, 91, null);
+      // Mobile: 90 idle days (never used: counted from sign-in), and one year.
+      await age(phone, 200, 89, new Date(Date.now() + DAY));
+      await me(phone).expect(200);
+      await age(phone, 200, 91, new Date(Date.now() + DAY));
       await me(phone).expect(401);
-      await age(phone, 200, 89, null);
-      await me(phone).expect(200); // and this request slid it forward
-      // ...but never past one year after issue.
-      await age(phone, 366, 1, null);
+      await age(phone, 91, null, new Date(Date.now() + DAY));
       await me(phone).expect(401);
-      // Never used: counted from issue.
-      await age(phone, 91, null, null);
-      await me(phone).expect(401);
-      await age(phone, 400, 0, new Date(Date.now() - DAY));
+      await age(phone, 366, 1, new Date(Date.now() - DAY));
       await me(phone).expect(401);
     });
 
