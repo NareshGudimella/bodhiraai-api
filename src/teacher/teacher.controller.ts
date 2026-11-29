@@ -246,7 +246,7 @@ export class TeacherController {
     );
   }
 
-  @Get('quizzes')
+  @Get(['quizzes', 'tests'])
   async quizzes(@CurrentUser() user: users) {
     const rows = await this.teachers.quizzesByTeacher(user);
     return ok(
@@ -265,7 +265,7 @@ export class TeacherController {
     );
   }
 
-  @Get('quizzes/:quiz/analytics')
+  @Get(['quizzes/:quiz/analytics', 'tests/:quiz/analytics'])
   async quizAnalytics(@CurrentUser() user: users, @Param('quiz') raw: string) {
     const q = await this.teachers.ownQuiz(user, routeId(raw, 'Quiz'));
     return ok(await this.teachers.quizAnalytics(q));

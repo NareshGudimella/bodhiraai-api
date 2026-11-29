@@ -25,6 +25,9 @@ import { ok } from '../common/http/api-response';
 import { toModel } from '../common/http/eloquent';
 import { iso8601 } from '../common/http/laravel';
 import { laravelValidate } from '../common/http/laravel-validator';
+import { AuditService } from '../cms/audit.service';
+import { Client, type ClientInfo } from '../common/decorators/client.decorator';
+import { adminLoginAsEnabled, setAdminLoginAs } from '../admin/login-as';
 import { pageFrom, pageMeta } from '../common/http/paginate';
 import { Role, RoleGroups } from '../common/roles';
 import { DB, type Db } from '../db/db';
@@ -91,6 +94,7 @@ export class SuperController {
   constructor(
     private readonly sup: SuperService,
     @Inject(DB) private readonly db: Db,
+    private readonly audit: AuditService,
   ) {}
 
   /** Route-model binding for School (soft-deleted schools 404; Sales: its own only, else 404). */
@@ -285,15 +289,53 @@ export class SuperController {
   @Roles(...RoleGroups.institutions)
   @Get('schools/:school')
   async school(@CurrentUser() user: users, @Param('school') raw: string) {
-    const d = await this.sup.schoolDetail(await this.findSchool(raw, user));
+    const found = await this.findSchool(raw, user);
+    const d = await this.sup.schoolDetail(found);
     return ok({
       ...d,
+      // not in legacy (2026-11-29): shown to the super admin, who alone can change it.
+      ...(user.role === (Role.SuperAdmin as string) && {
+        admin_login_as: adminLoginAsEnabled(found),
+      }),
       school: withoutPlatformFields(user, d.school),
       stats: withoutPlatformFields(user, {
         ...d.stats,
         ...(user.role === (Role.Sales as string) && { mrr: undefined }),
       }),
     });
+  }
+
+  /**
+   * not in legacy (2026-11-29): lets this institution's admins "Login as" their branch
+   * managers. Super admin only (the class default); audited.
+   */
+  @Patch('schools/:school/login-as')
+  async setLoginAs(
+    @CurrentUser() user: users,
+    @Param('school') raw: string,
+    @Body() body: unknown,
+    @Client() client: ClientInfo,
+  ) {
+    const school = await this.findSchool(raw, user);
+    const { enabled } = await laravelValidate(this.db, body, {
+      enabled: ['required', 'boolean'],
+    });
+    const on =
+      enabled === true ||
+      enabled === 1 ||
+      enabled === '1' ||
+      enabled === 'true';
+    await setAdminLoginAs(this.db, school, on);
+    await this.audit.log(
+      user,
+      client,
+      on ? 'school.login_as_enabled' : 'school.login_as_disabled',
+      { type: 'App\\Models\\School', id: school.id },
+    );
+    return ok(
+      { admin_login_as: on },
+      on ? 'Login as turned on.' : 'Login as turned off.',
+    );
   }
 
   @Roles(...RoleGroups.institutions)

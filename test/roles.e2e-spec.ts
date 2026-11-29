@@ -652,6 +652,17 @@ describe('Roles, institutions and branches (e2e)', () => {
       const list = await get('inst', '/admin/branches').expect(200);
       expect(list.body.data.max_branches).toBe(2);
       expect(list.body.data.branches).toHaveLength(2);
+      // not in legacy (2026-11-29): role counts, managers and the unplaced people and classes.
+      expect(list.body.data.branches[0]).toMatchObject({
+        students_count: 0,
+        teachers_count: 0,
+        parents_count: 0,
+        managers: [],
+      });
+      expect(Object.keys(list.body.data.unassigned)).toEqual([
+        'users',
+        'classes',
+      ]);
 
       // Super, accounts and sales (own) manage them too; raising the cap allows one more.
       await post('super', `/super/schools/${school.id}/branches`, {
@@ -973,6 +984,42 @@ describe('Roles, institutions and branches (e2e)', () => {
           (s: { email: string }) => s.email === email('direct-sales'),
         ),
       ).toBe(false);
+    });
+
+    // not in legacy (2026-11-29): one individual student's page.
+    it('shows one individual student, with invoices only for those who see money', async () => {
+      const list = await get(
+        'super',
+        '/super/direct-students?per_page=100',
+      ).expect(200);
+      const mine = list.body.data.find(
+        (s: { email: string }) => s.email === email('direct-sales'),
+      );
+      const bySuper = await get(
+        'super',
+        `/super/direct-students/${mine.id}`,
+      ).expect(200);
+      expect(bySuper.body.data).toMatchObject({
+        id: mine.id,
+        name: mine.name,
+        subscription: { status: 'trialing' },
+      });
+      expect(bySuper.body.data.subscriptions.length).toBeGreaterThan(0);
+      expect(bySuper.body.data).toHaveProperty('invoices');
+      expect(Object.keys(bySuper.body.data.insights)).toContain('activity_30d');
+      // By public id too; sales sees no invoices; a school's student or a teacher 404s.
+      const bySales = await get(
+        'sales',
+        `/super/direct-students/${mine.public_id}`,
+      ).expect(200);
+      expect(bySales.body.data).not.toHaveProperty('invoices');
+      await get('accounts', `/super/direct-students/${mine.id}`).expect(200);
+      const schoolStudent = await db.query.users.findFirst({
+        where: eq(users.email, 'student@bodhira.test'),
+      });
+      await get('super', `/super/direct-students/${schoolStudent!.id}`).expect(
+        404,
+      );
     });
 
     it('fixes the gap: a student added through /admin/users by the super admin gets a subscription', async () => {

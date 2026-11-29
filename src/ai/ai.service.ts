@@ -13,6 +13,7 @@ import {
   sql,
 } from 'drizzle-orm';
 import { ApiException } from '../common/http/api.exception';
+import { planFeatures } from '../billing/plan-features';
 import { schoolOf } from '../common/direct-school';
 import { modelNotFound } from '../common/http/laravel';
 import { strLimit } from '../common/http/php-strings';
@@ -155,6 +156,10 @@ export class AiService {
 
   /** The school's override, else the platform limit (Integrations → AI tutor, default 5000). A 0 override falls through. */
   async dailyTokenLimit(user: users) {
+    // not in legacy (2026-11-29): Individual Premium is sold with an unlimited AI tutor
+    // (the per-minute rate limit still applies).
+    if ((await planFeatures(this.db, user)).ai_unlimited)
+      return Number.MAX_SAFE_INTEGER;
     // Bodhira Direct members get the platform default, like legacy B2C.
     const schoolId = await schoolOf(this.db, user);
     const school = schoolId
@@ -180,6 +185,15 @@ export class AiService {
   async tokenStatus(user: users) {
     const limit = await this.dailyTokenLimit(user);
     const used = Math.min(limit, await this.tokensUsedToday(user));
+    // not in legacy (2026-11-29): Individual Premium, no daily cap.
+    if (limit === Number.MAX_SAFE_INTEGER)
+      return {
+        limit: null,
+        used,
+        remaining: null,
+        percent: 0,
+        unlimited: true,
+      };
     return {
       limit,
       used,

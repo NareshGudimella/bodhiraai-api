@@ -128,6 +128,21 @@ export class ChatController {
     return link?.users_parent_student_parent_idTousers ?? null;
   }
 
+  /** firstParentOf for many students at once, by student id (same order: lowest parent id, then link id). */
+  private async firstParentsOf(studentIds: bigint[]) {
+    const out = new Map<bigint, users>();
+    if (!studentIds.length) return out;
+    const links = await this.db.query.parent_student.findMany({
+      where: inArray(parent_student.student_id, [...new Set(studentIds)]),
+      orderBy: [asc(parent_student.parent_id), asc(parent_student.id)],
+      with: { users_parent_student_parent_idTousers: true },
+    });
+    for (const l of links)
+      if (!out.has(l.student_id) && l.users_parent_student_parent_idTousers)
+        out.set(l.student_id, l.users_parent_student_parent_idTousers);
+    return out;
+  }
+
   @Get()
   async index(@CurrentUser() me: users) {
     const list = await this.db.query.conversations.findMany({
@@ -224,9 +239,13 @@ export class ChatController {
           },
         },
       });
+      // One query for every student's first parent (was one per student: 42 for a class of 42).
+      const firstParents = await this.firstParentsOf(
+        classes.flatMap((c) => c.class_student.map((e) => e.student_id)),
+      );
       for (const c of classes) {
         for (const enrolment of c.class_student) {
-          const parent = await this.firstParentOf(enrolment.users);
+          const parent = firstParents.get(enrolment.student_id) ?? null;
           if (parent && !seen.has(parent.id)) {
             seen.add(parent.id);
             out.push({

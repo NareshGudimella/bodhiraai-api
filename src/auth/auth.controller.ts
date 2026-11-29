@@ -1,4 +1,14 @@
-import { Body, Controller, Get, HttpCode, Post, Query } from '@nestjs/common';
+import {
+  Body,
+  Controller,
+  Delete,
+  Get,
+  HttpCode,
+  Param,
+  Post,
+  Query,
+} from '@nestjs/common';
+import { iso8601, modelNotFound, routeId } from '../common/http/laravel';
 import type { users } from '../db/types';
 import {
   CurrentTokenId,
@@ -185,6 +195,49 @@ export class AuthController {
   async logout(@CurrentTokenId() tokenId: bigint) {
     await this.tokens.revoke(tokenId);
     return ok(null, 'Logged out.');
+  }
+
+  /** not in legacy (2026-11-29): where the user is signed in (Settings → Sessions). */
+  @Get('sessions')
+  async sessions(
+    @CurrentUser() user: users,
+    @CurrentTokenId() tokenId: bigint,
+  ) {
+    const rows = await this.tokens.sessions(user.id);
+    return ok(
+      rows.map((r) => ({
+        id: r.id,
+        device: r.name,
+        current: r.id === tokenId,
+        last_used_at: iso8601(r.last_used_at),
+        created_at: iso8601(r.created_at),
+        expires_at: iso8601(r.expires_at),
+      })),
+    );
+  }
+
+  /** not in legacy (2026-11-29): sign one of your sessions out (404 for anyone else's). */
+  @Delete('sessions/:session')
+  @HttpCode(200)
+  async revokeSession(
+    @CurrentUser() user: users,
+    @Param('session') raw: string,
+  ) {
+    const id = routeId(raw, 'Session');
+    if (!(await this.tokens.revokeOwn(user.id, id)))
+      throw modelNotFound('Session', id);
+    return ok(null, 'Session signed out.');
+  }
+
+  /** not in legacy (2026-11-29): sign out everywhere except this session. */
+  @Post('logout-others')
+  @HttpCode(200)
+  async logoutOthers(
+    @CurrentUser() user: users,
+    @CurrentTokenId() tokenId: bigint,
+  ) {
+    await this.tokens.revokeAllForUser(user.id, tokenId);
+    return ok(null, 'Signed out of every other session.');
   }
 
   @Post('logout-all')

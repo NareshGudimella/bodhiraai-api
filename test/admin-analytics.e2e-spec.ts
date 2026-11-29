@@ -266,7 +266,24 @@ describe('Admin analytics and super AI usage (e2e)', () => {
       'classes',
       'attendance_trend',
       'totals',
+      'insights',
     ]);
+    // not in legacy (2026-11-29).
+    expect(Object.keys(body.data.insights)).toEqual([
+      'activity_30d',
+      'engagement',
+      'subjects',
+      'assignments',
+      'ai_tutor',
+      'top_students',
+      'needs_attention',
+    ]);
+    expect(body.data.insights.activity_30d).toHaveLength(30);
+    const e = body.data.insights.engagement;
+    expect(e.active_7d).toBeLessThanOrEqual(e.active_30d);
+    expect(e.active_30d + e.never_signed_in).toBeLessThanOrEqual(e.students);
+    const a = body.data.insights.assignments;
+    expect(a.graded + a.pending_grading).toBe(a.submissions);
     expect(Object.keys(body.data.classes[0])).toEqual([
       'id',
       'slug',

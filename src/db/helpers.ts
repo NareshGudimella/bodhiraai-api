@@ -115,3 +115,11 @@ export function columnNamed(table: PgTable, name: string): AnyColumn {
   if (!col) throw new Error(`Unknown column: ${name}`);
   return col;
 }
+
+/**
+ * A table-qualified column for correlated subqueries inside `.select({...})`: Drizzle
+ * prints select-field columns unqualified, so a bare `${table.id}` there can bind to the
+ * subquery's own table instead of the outer row.
+ */
+export const outer = (table: string, column: string) =>
+  sql`${sql.identifier(table)}.${sql.identifier(column)}`;

@@ -227,7 +227,11 @@ export class StudentService {
     return syllabusIds;
   }
 
-  async subjectsForStudent(student: users): Promise<subjects[]> {
+  /** `allGrades` (not in legacy, 2026-11-29): every grade the student's school and syllabuses cover. */
+  async subjectsForStudent(
+    student: users,
+    allGrades = false,
+  ): Promise<subjects[]> {
     const syllabusIds = await this.syllabusIdsFor(student);
     const schoolId = await schoolOf(this.db, student);
 
@@ -242,7 +246,7 @@ export class StudentService {
       where: and(
         eq(subjectsTable.is_active, true),
         or(...visible),
-        student.grade
+        student.grade && !allGrades
           ? or(
               eq(subjectsTable.grade, student.grade),
               isNull(subjectsTable.grade),
@@ -308,8 +312,8 @@ export class StudentService {
     await this.authorizeSubject(student, subject);
   }
 
-  async subjectsWithChapterCounts(student: users) {
-    const subjects = await this.subjectsForStudent(student);
+  async subjectsWithChapterCounts(student: users, allGrades = false) {
+    const subjects = await this.subjectsForStudent(student, allGrades);
     const counts = await this.db
       .select({ subject_id: chapters.subject_id, n: count() })
       .from(chapters)

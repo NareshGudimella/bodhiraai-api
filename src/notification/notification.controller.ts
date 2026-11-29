@@ -8,7 +8,7 @@ import {
   Post,
   Query,
 } from '@nestjs/common';
-import { and, eq, isNull, asc } from 'drizzle-orm';
+import { and, asc, eq, inArray, isNull, notInArray, sql } from 'drizzle-orm';
 import { CurrentUser } from '../common/decorators/auth.decorators';
 import { ok } from '../common/http/api-response';
 import { iso8601, jsonCast, modelNotFoundClass } from '../common/http/laravel';
@@ -29,6 +29,15 @@ type NotificationData = {
   url?: string;
 };
 
+/** not in legacy (2026-11-29): notification kinds grouped for the inbox filters. */
+export const CATEGORIES: Record<string, string[]> = {
+  assignments: ['AssignmentPublished', 'NewSubmission'],
+  grades: ['SubmissionGraded'],
+  live: ['LiveClassScheduled'],
+};
+const typesOf = (category: string) =>
+  (CATEGORIES[category] ?? []).map((t) => `App\\Notifications\\${t}`);
+
 /** /api/v1/me/notifications — port of Api\V1\Shared\NotificationApiController (any signed-in user). */
 @Controller('me/notifications')
 export class NotificationController {
@@ -43,10 +52,28 @@ export class NotificationController {
 
   /** `$user->notifications()->paginate(25)`: newest first, `?page=` like Laravel. */
   @Get()
-  async index(@CurrentUser() user: users, @Query('page') rawPage?: string) {
+  async index(
+    @CurrentUser() user: users,
+    @Query('page') rawPage?: string,
+    // not in legacy (2026-11-29): `?filter=unread` and `?category=assignments|grades|live|other`.
+    @Query('filter') filter?: string,
+    @Query('category') category?: string,
+    @Query('with') withExtra?: string,
+  ) {
     const page = pageFrom(rawPage);
-    const where = this.mine(user);
-    const [rows, total, unread] = await Promise.all([
+    const known = Object.values(CATEGORIES)
+      .flat()
+      .map((t) => `App\\Notifications\\${t}`);
+    const where = and(
+      this.mine(user),
+      filter === 'unread' ? isNull(notifications.read_at) : undefined,
+      category === 'other'
+        ? notInArray(notifications.type, known)
+        : category && CATEGORIES[category]
+          ? inArray(notifications.type, typesOf(category))
+          : undefined,
+    );
+    const [rows, total, unread, byType] = await Promise.all([
       this.db.query.notifications.findMany({
         where,
         orderBy: [myDesc(notifications.created_at), asc(notifications.id)],
@@ -54,8 +81,34 @@ export class NotificationController {
         limit: PER_PAGE,
       }),
       this.db.$count(notifications, where),
-      this.db.$count(notifications, and(where, isNull(notifications.read_at))),
+      this.db.$count(
+        notifications,
+        and(this.mine(user), isNull(notifications.read_at)),
+      ),
+      this.db
+        .select({
+          type: notifications.type,
+          n: sql<number>`count(*)::int`,
+          unread: sql<number>`(count(*) filter (where ${notifications.read_at} is null))::int`,
+        })
+        .from(notifications)
+        .where(this.mine(user))
+        .groupBy(notifications.type),
     ]);
+    const categories = Object.fromEntries(
+      [...Object.keys(CATEGORIES), 'other'].map((c) => {
+        const rows = byType.filter((r) =>
+          c === 'other' ? !known.includes(r.type) : typesOf(c).includes(r.type),
+        );
+        return [
+          c,
+          {
+            total: rows.reduce((n, r) => n + r.n, 0),
+            unread: rows.reduce((n, r) => n + r.unread, 0),
+          },
+        ];
+      }),
+    );
     return ok(
       rows.map((n) => {
         const d = jsonCast<NotificationData>(n.data) ?? {};
@@ -78,6 +131,9 @@ export class NotificationController {
         total,
         last_page: Math.max(1, Math.ceil(total / PER_PAGE)),
         unread_count: unread,
+        // not in legacy (2026-11-29): totals per kind for the filter chips, on request only
+        // (`?with=categories`), so the legacy meta shape stays as it was.
+        ...(withExtra === 'categories' && { categories }),
       },
     );
   }

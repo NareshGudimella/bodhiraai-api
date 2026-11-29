@@ -203,13 +203,19 @@ describe('Background jobs with Redis (e2e)', () => {
   });
 
   afterAll(async () => {
-    await worker?.close();
-    const q = new Queue(QUEUE_NAME, {
-      prefix: PREFIX,
-      connection: { url: REDIS },
-    });
-    await q.obliterate({ force: true });
-    await q.close();
+    // Queue teardown first, but its failure (Redis down) must not skip the database
+    // cleanup below: a failed teardown once left these test users and schools behind.
+    try {
+      await worker?.close();
+      const q = new Queue(QUEUE_NAME, {
+        prefix: PREFIX,
+        connection: { url: REDIS },
+      });
+      await q.obliterate({ force: true });
+      await q.close();
+    } catch (e) {
+      console.warn('jobs e2e: queue teardown failed', e);
+    }
     for (const [k, v] of Object.entries(envBefore)) {
       if (v === undefined) delete process.env[k];
       else process.env[k] = v;

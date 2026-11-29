@@ -1,4 +1,12 @@
-import { Body, Controller, Get, Inject, Post, Query } from '@nestjs/common';
+import {
+  Body,
+  Controller,
+  Get,
+  Inject,
+  Param,
+  Post,
+  Query,
+} from '@nestjs/common';
 import {
   and,
   count,
@@ -14,7 +22,7 @@ import {
 import { CurrentUser, Roles } from '../common/decorators/auth.decorators';
 import { individualSchool } from '../common/direct-school';
 import { ok } from '../common/http/api-response';
-import { iso8601 } from '../common/http/laravel';
+import { iso8601, modelNotFound } from '../common/http/laravel';
 import { laravelValidate } from '../common/http/laravel-validator';
 import { pageFrom, pageMeta } from '../common/http/paginate';
 import { ID_MAX, NEW_PASSWORD_RULES, PHONE_FORMAT } from '../common/http/rules';
@@ -24,6 +32,7 @@ import { asc, containsCi, myDesc, mySum } from '../db/helpers';
 import { invoices, subscriptions, users as usersTable } from '../db/schema';
 import type { users } from '../db/types';
 import { AdminService } from './admin.service';
+import { userInsights } from './user-insights';
 
 const USER_TYPE = 'App\\Models\\User';
 
@@ -175,6 +184,89 @@ export class DirectStudentsController {
   }
 
   /** Add a Bodhira Direct student with the same trial subscription as self sign-up. */
+  /**
+   * not in legacy (2026-11-29): one individual student (the student page): profile,
+   * syllabus, subscription history, learning summary, and invoices for those who see money
+   * (super admin, accounts). By numeric id or public id; anyone else 404s.
+   */
+  @Roles(...RoleGroups.direct)
+  @Get('direct-students/:student')
+  async show(@CurrentUser() actor: users, @Param('student') raw: string) {
+    const u = await this.db.query.users.findFirst({
+      where: and(
+        /^\d+$/.test(raw)
+          ? eq(usersTable.id, BigInt(raw))
+          : eq(usersTable.public_id, raw),
+        eq(usersTable.role, 'student'),
+        individualSchool(usersTable.school_id),
+      ),
+      with: { syllabi: { columns: { name: true, board: true, grade: true } } },
+    });
+    if (!u) throw modelNotFound('User', raw);
+    const money = (RoleGroups.billing as string[]).includes(actor.role);
+    const [subs, invoiceRows, insights] = await Promise.all([
+      this.db
+        .select()
+        .from(subscriptions)
+        .where(
+          and(
+            eq(subscriptions.subscribable_type, USER_TYPE),
+            eq(subscriptions.subscribable_id, u.id),
+          ),
+        )
+        .orderBy(desc(subscriptions.id)),
+      money
+        ? this.db
+            .select()
+            .from(invoices)
+            .where(eq(invoices.user_id, u.id))
+            .orderBy(desc(invoices.issued_at), desc(invoices.id))
+            .limit(20)
+        : Promise.resolve([]),
+      userInsights(this.db, u),
+    ]);
+    return ok({
+      id: u.id,
+      public_id: u.public_id,
+      name: u.name,
+      email: u.email,
+      phone: u.phone,
+      username: u.username,
+      grade: u.grade,
+      status: u.status,
+      gender: u.gender,
+      created_at: iso8601(u.created_at),
+      last_login_at: iso8601(u.last_login_at),
+      syllabus: u.syllabi
+        ? {
+            name: u.syllabi.name,
+            board: u.syllabi.board,
+            grade: u.syllabi.grade,
+          }
+        : null,
+      subscription: subs[0] ? subscriptionResource(subs[0]) : null,
+      subscriptions: subs.map((x) => ({
+        ...subscriptionResource(x),
+        created_at: iso8601(x.created_at),
+      })),
+      ...(money && {
+        invoices: invoiceRows.map((i) => ({
+          id: i.id,
+          public_id: i.public_id,
+          number: i.number,
+          plan_name: i.plan_name,
+          cycle: i.cycle,
+          total_paise: i.total_paise,
+          currency: i.currency,
+          status: i.status,
+          issued_at: iso8601(i.issued_at),
+          paid_at: iso8601(i.paid_at),
+        })),
+      }),
+      insights: 'student' in insights ? insights.student : null,
+    });
+  }
+
   @Roles(...RoleGroups.direct)
   @Post('direct-students')
   async create(@CurrentUser() actor: users, @Body() body: unknown) {

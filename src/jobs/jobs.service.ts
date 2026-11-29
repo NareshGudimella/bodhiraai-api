@@ -6,7 +6,13 @@ import {
   Module,
   type BeforeApplicationShutdown,
 } from '@nestjs/common';
-import { Queue, UnrecoverableError, Worker, type Job } from 'bullmq';
+import {
+  DelayedError,
+  Queue,
+  UnrecoverableError,
+  Worker,
+  type Job,
+} from 'bullmq';
 import Redis from 'ioredis';
 
 /**
@@ -42,6 +48,18 @@ export const JOB_POLICY: Record<JobName, { attempts: number; delay: number }> =
   };
 
 export const QUEUE_NAME = 'jobs';
+
+/**
+ * not in legacy (2026-11-29): CPU-heavy jobs may use at most half the worker's slots
+ * (at least one), so emails, invoices and notifications always have room. A heavy job
+ * that finds its share busy goes back to the queue (delayed, no attempt used).
+ */
+export const HEAVY_JOBS: ReadonlySet<JobName> = new Set(['video-transcode']);
+export const HEAVY_RETRY_MS = 30_000;
+export const heavySlots = (concurrency: number) =>
+  Math.max(1, Math.floor(concurrency / 2));
+/** Long jobs (a transcode runs for many minutes): the lock a worker holds and renews. */
+export const WORKER_LOCK_MS = 5 * 60_000;
 
 /** Error text for logs: one line, bounded, email addresses masked. */
 /** host:port/db of a Redis URL, without the password (for logs). */
@@ -226,8 +244,29 @@ export class JobsService
     return fn;
   }
 
+  /** Slots for HEAVY_JOBS in this worker, and how many are running. */
+  private heavyLimit = 1;
+  private heavyRunning = 0;
+
   /** The BullMQ processor: runs one attempt of a job. Exported for the unit tests. */
-  async process(job: Job): Promise<void> {
+  async process(job: Job, token?: string): Promise<void> {
+    if (HEAVY_JOBS.has(job.name as JobName)) {
+      if (this.heavyRunning >= this.heavyLimit) {
+        // Its share is busy: back to the queue for a while (DelayedError: no attempt used).
+        await job.moveToDelayed(Date.now() + HEAVY_RETRY_MS, token);
+        throw new DelayedError();
+      }
+      this.heavyRunning++;
+      try {
+        return await this.attempt(job);
+      } finally {
+        this.heavyRunning--;
+      }
+    }
+    return this.attempt(job);
+  }
+
+  private async attempt(job: Job): Promise<void> {
     const attempt = job.attemptsMade + 1;
     const attempts = job.opts.attempts ?? 1;
     const tag = `job=${job.name} id=${job.id} attempt=${attempt}/${attempts}`;
@@ -248,19 +287,88 @@ export class JobsService
   /** The worker process only (`src/worker.ts`): consume the queue. */
   startWorker(concurrency = Number(process.env.WORKER_CONCURRENCY) || 5) {
     if (!this.url) throw new Error('The worker needs REDIS_URL');
-    this.worker = new Worker(QUEUE_NAME, (job) => this.process(job), {
-      prefix: this.prefix,
-      // Workers wait for Redis to come back rather than failing commands.
-      connection: { url: this.url, maxRetriesPerRequest: null },
-      concurrency,
-    });
+    this.heavyLimit = heavySlots(concurrency);
+    this.worker = new Worker(
+      QUEUE_NAME,
+      (job, token) => this.process(job, token),
+      {
+        prefix: this.prefix,
+        // Workers wait for Redis to come back rather than failing commands.
+        connection: { url: this.url, maxRetriesPerRequest: null },
+        concurrency,
+        // A transcode holds its lock for minutes; a job whose worker died is
+        // retried once (stalled), then failed, so a video that kills the worker can't loop.
+        lockDuration: WORKER_LOCK_MS,
+        maxStalledCount: 1,
+      },
+    );
     this.worker.on('error', (e) =>
       this.logger.error(`worker error=${logSafe(e)}`),
     );
     this.logger.log(
-      `worker started queue=${QUEUE_NAME} concurrency=${concurrency}`,
+      `worker started queue=${QUEUE_NAME} concurrency=${concurrency} heavy_slots=${this.heavyLimit}`,
     );
     return this.worker;
+  }
+
+  /**
+   * not in legacy (2026-11-29): the jobs of one name, by state, for the panel's Video
+   * processing page (newest first; finished ones as kept by removeOnComplete/removeOnFail).
+   * null without a queue (inline mode).
+   */
+  async jobsNamed(name: JobName, perState = 100) {
+    const queue = this.queue;
+    if (!queue) return null;
+    if (this.redis?.status !== 'ready')
+      throw new Error(`Redis connection ${this.redis?.status}`);
+    const states = [
+      'active',
+      'waiting',
+      'prioritized',
+      'delayed',
+      'failed',
+      'completed',
+    ] as const;
+    const out: {
+      id: string;
+      state: (typeof states)[number];
+      data: Record<string, unknown>;
+      attempts_made: number;
+      attempts: number;
+      added_at: number;
+      started_at: number | null;
+      finished_at: number | null;
+      error: string | null;
+    }[] = [];
+    for (const state of states) {
+      // shortcut: scans the newest `perState` jobs of every name; fine while videos are rare.
+      for (const j of await queue.getJobs([state], 0, perState - 1)) {
+        if (j?.name !== name) continue;
+        out.push({
+          id: String(j.id),
+          state,
+          data: j.data as Record<string, unknown>,
+          attempts_made: j.attemptsMade,
+          attempts: j.opts.attempts ?? 1,
+          added_at: j.timestamp,
+          started_at: j.processedOn ?? null,
+          finished_at: j.finishedOn ?? null,
+          error: j.failedReason ? logSafe(j.failedReason) : null,
+        });
+      }
+    }
+    return out;
+  }
+
+  /** Workers connected to the queue, or null when Redis won't list clients (some managed Redis). */
+  async workerCount(): Promise<number | null> {
+    const queue = this.queue;
+    if (!queue || this.redis?.status !== 'ready') return null;
+    try {
+      return (await queue.getWorkers()).length;
+    } catch {
+      return null;
+    }
   }
 
   /** Waiting/active/delayed/failed counts, for the deep /health. */

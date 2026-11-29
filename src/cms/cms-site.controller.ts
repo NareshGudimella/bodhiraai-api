@@ -14,7 +14,7 @@ import {
 } from '@nestjs/common';
 import { RateLimit } from '../common/decorators/rate-limit';
 import { AnyFilesInterceptor } from '@nestjs/platform-express';
-import { and, asc, eq, isNull, max } from 'drizzle-orm';
+import { and, asc, eq, isNull, max, sql } from 'drizzle-orm';
 import sharp from 'sharp';
 import { CurrentUser, Roles } from '../common/decorators/auth.decorators';
 import { Client, type ClientInfo } from '../common/decorators/client.decorator';
@@ -107,7 +107,7 @@ export class CmsSiteController {
 
   @Roles(...RoleGroups.cmsContent)
   @Get()
-  async dashboard(@CurrentUser() user: users) {
+  async dashboard(@CurrentUser() user: users, @Query('with') extra?: string) {
     // not in legacy: lead counts and messages are for the Super Admin only (cms_manager and seo never see leads).
     const leads = user.role === (Role.SuperAdmin as string);
     const db = this.db;
@@ -150,6 +150,8 @@ export class CmsSiteController {
       }),
     ]);
     return ok({
+      // not in legacy (2026-11-29): `?with=overview` adds every collection, drafts and SEO gaps (opt-in, parity tests pin the rest).
+      ...(extra === 'overview' && { overview: await this.overview() }),
       stats: [
         { label: 'Published pages', value: pages, href: '/cms/pages' },
         { label: 'Blog posts', value: posts, href: '/cms/posts' },
@@ -194,6 +196,89 @@ export class CmsSiteController {
         }),
       ),
     });
+  }
+
+  /** The Web Studio dashboard's fuller picture (not in legacy, 2026-11-29). */
+  private async overview() {
+    const live = (t: string, soft: boolean) =>
+      sql.raw(
+        `(select count(*)::int from ${t}${soft ? ' where deleted_at is null' : ''})`,
+      );
+    const off = (t: string, soft: boolean) =>
+      sql.raw(
+        `(select count(*)::int from ${t} where not is_active${soft ? ' and deleted_at is null' : ''})`,
+      );
+    const COLLECTIONS: [string, string, string, boolean][] = [
+      ['Services', 'services', '/cms/services', true],
+      ['Features', 'features', '/cms/features', false],
+      ['Testimonials', 'testimonials', '/cms/testimonials', true],
+      ['FAQs', 'faqs', '/cms/faqs', false],
+      ['Team', 'team_members', '/cms/team', true],
+      ['Categories', 'blog_categories', '/cms/categories', false],
+    ];
+    const { rows } = await this.db.execute<Record<string, number>>(sql`
+      select
+        ${sql.join(
+          COLLECTIONS.flatMap(([, t, , soft]) => [
+            sql`${live(t, soft)} as ${sql.identifier(`${t}_total`)}`,
+            sql`${off(t, soft)} as ${sql.identifier(`${t}_hidden`)}`,
+          ]),
+          sql`, `,
+        )},
+        (select count(*)::int from pages where deleted_at is null and status <> 'published') as pages_draft,
+        (select count(*)::int from blog_posts where deleted_at is null and status = 'draft') as posts_draft,
+        (select count(*)::int from blog_posts where deleted_at is null and status = 'published' and published_at > now()) as posts_scheduled,
+        (select count(*)::int from blog_posts where deleted_at is null and status = 'published' and published_at >= now() - interval '30 days' and published_at <= now()) as posts_30d,
+        (select coalesce(sum(views), 0)::int from blog_posts where deleted_at is null) as post_views,
+        (select count(*)::int from media) as media,
+        (select coalesce(sum(size), 0)::bigint::float8 from media) as media_bytes,
+        (select count(*)::int from menu_items where is_active) as menu_items,
+        (select count(*)::int from social_links where is_active) as social_links,
+        (select count(*)::int from pages where deleted_at is null and status = 'published'
+           and (coalesce(trim(meta_title), '') = '' or coalesce(trim(meta_description), '') = '')) as pages_missing_meta,
+        (select count(*)::int from blog_posts where deleted_at is null and status = 'published'
+           and (coalesce(trim(meta_title), '') = '' or coalesce(trim(meta_description), '') = '')) as posts_missing_meta,
+        (select count(*)::int from blog_posts where deleted_at is null and status = 'published' and coalesce(cover_image_url, '') = '') as posts_without_cover`);
+    const r = rows[0];
+    const top = await this.db.query.blog_posts.findMany({
+      where: and(
+        isNull(blog_posts.deleted_at),
+        eq(blog_posts.status, 'published'),
+      ),
+      orderBy: [myDesc(blog_posts.views), asc(blog_posts.id)],
+      columns: {
+        id: true,
+        slug: true,
+        title: true,
+        views: true,
+        published_at: true,
+      },
+      limit: 5,
+    });
+    return {
+      collections: COLLECTIONS.map(([label, t, href]) => ({
+        label,
+        href,
+        total: r[`${t}_total`],
+        hidden: r[`${t}_hidden`],
+      })),
+      drafts: {
+        pages: r.pages_draft,
+        posts: r.posts_draft,
+        scheduled_posts: r.posts_scheduled,
+      },
+      posts_last_30d: r.posts_30d,
+      post_views: r.post_views,
+      media: { files: r.media, bytes: r.media_bytes },
+      menu_items: r.menu_items,
+      social_links: r.social_links,
+      seo: {
+        pages_missing_meta: r.pages_missing_meta,
+        posts_missing_meta: r.posts_missing_meta,
+        posts_without_cover: r.posts_without_cover,
+      },
+      top_posts: top.map((p) => toModel('blog_posts', p)),
+    };
   }
 
   // ---- Settings ------------------------------------------------------

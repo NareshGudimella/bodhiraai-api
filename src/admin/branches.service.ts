@@ -1,5 +1,5 @@
 import { Inject, Injectable } from '@nestjs/common';
-import { and, eq, ne } from 'drizzle-orm';
+import { and, eq, inArray, isNull, ne, sql } from 'drizzle-orm';
 import { assertNotDirect } from '../common/direct-school';
 import { ValidationFailed } from '../common/http/api.exception';
 import { iso8601, modelNotFound, routeId } from '../common/http/laravel';
@@ -22,7 +22,13 @@ export const BRANCH_RULES = {
   state: ['nullable', 'string', 'max:80'],
 };
 
-type WithCounts = branches & { users_count?: number; classes_count?: number };
+type WithCounts = branches & {
+  users_count?: number;
+  classes_count?: number;
+  students_count?: number;
+  teachers_count?: number;
+  parents_count?: number;
+};
 
 export const branchResource = (b: WithCounts) => ({
   id: b.id,
@@ -36,6 +42,10 @@ export const branchResource = (b: WithCounts) => ({
   status: b.status,
   users_count: b.users_count ?? undefined,
   classes_count: b.classes_count ?? undefined,
+  // not in legacy (2026-11-29): the branch's people by role (list only).
+  students_count: b.students_count ?? undefined,
+  teachers_count: b.teachers_count ?? undefined,
+  parents_count: b.parents_count ?? undefined,
   created_at: iso8601(b.created_at),
 });
 
@@ -55,8 +65,78 @@ export class BranchesService {
       extras: (t) => ({
         users_count: countOf(usersTable, 'branch_id', t.id).as('users_count'),
         classes_count: countOf(classes, 'branch_id', t.id).as('classes_count'),
+        students_count: countOf(
+          usersTable,
+          'branch_id',
+          t.id,
+          (c) => sql`${c('role')} = 'student'`,
+        ).as('students_count'),
+        teachers_count: countOf(
+          usersTable,
+          'branch_id',
+          t.id,
+          (c) => sql`${c('role')} = 'teacher'`,
+        ).as('teachers_count'),
+        parents_count: countOf(
+          usersTable,
+          'branch_id',
+          t.id,
+          (c) => sql`${c('role')} = 'parent'`,
+        ).as('parents_count'),
       }),
     });
+  }
+
+  /**
+   * not in legacy (2026-11-29): each branch's managers, and the school's people and
+   * classes not yet in any branch (so the admin can see what still needs placing).
+   */
+  async overview(school: schools, branchIds: bigint[]) {
+    const managers = branchIds.length
+      ? await this.db
+          .select({
+            id: usersTable.id,
+            name: usersTable.name,
+            email: usersTable.email,
+            status: usersTable.status,
+            last_login_at: usersTable.last_login_at,
+            branch_id: usersTable.branch_id,
+          })
+          .from(usersTable)
+          .where(
+            and(
+              inArray(usersTable.branch_id, branchIds),
+              eq(usersTable.role, 'branch_manager'),
+            ),
+          )
+          .orderBy(asc(usersTable.name))
+      : [];
+    const [users, classCount] = await Promise.all([
+      this.db.$count(
+        usersTable,
+        and(
+          eq(usersTable.school_id, school.id),
+          isNull(usersTable.branch_id),
+          inArray(usersTable.role, ['student', 'teacher', 'parent']),
+        ),
+      ),
+      this.db.$count(
+        classes,
+        and(eq(classes.school_id, school.id), isNull(classes.branch_id)),
+      ),
+    ]);
+    const unassigned = { users, classes: classCount };
+    return {
+      managers: managers.map((m) => ({
+        id: m.id,
+        name: m.name,
+        email: m.email,
+        status: m.status,
+        last_login_at: iso8601(m.last_login_at),
+        branch_id: m.branch_id,
+      })),
+      unassigned,
+    };
   }
 
   /** A branch of this school; any other branch 404s like a missing one. */

@@ -8,7 +8,16 @@ import type { JobsService } from '../jobs/jobs.service';
 import { decryptSecret } from '../mail/mail-crypto';
 import { StorageService } from '../storage/storage.service';
 import { apiOrigin, signUpload, verifyUpload } from './direct-upload';
-import { assertDiskSpace, transcodeToHls } from './hls-transcode';
+import { statfs } from 'node:fs/promises';
+import {
+  assertDiskSpace,
+  encodeTimeoutMs,
+  ffmpegThreads,
+  overVideoLimits,
+  reserveDiskSpace,
+  run,
+  transcodeToHls,
+} from './hls-transcode';
 import { hlsDuration, VideoJobs } from './video-jobs.service';
 
 const KEY = 'video-imports/lessons/1/clip-abcdefgh.mp4';
@@ -165,7 +174,53 @@ describe('VideoJobs (video-transcode job, real ffmpeg)', () => {
     await expect(assertDiskSpace(dir, 1e15, true)).rejects.toThrow(
       /Not enough free disk space/,
     );
-    await expect(assertDiskSpace(dir, 1000, true)).resolves.toBeUndefined();
+    await expect(assertDiskSpace(dir, 1000, true)).resolves.toBe(2500);
+  });
+
+  // not in legacy (2026-11-29): two transcodes may run at once.
+  it('counts the space a running transcode has claimed', async () => {
+    const s = await statfs(dir);
+    const free = s.bavail * s.bsize;
+    // Each needs 1.5x its size (local original): two of 40% of the free space don't fit together.
+    const size = Math.floor((free * 0.4) / 1.5);
+    const release = await reserveDiskSpace(dir, size, false);
+    await expect(reserveDiskSpace(dir, size * 2, false)).rejects.toThrow(
+      /Not enough free disk space/,
+    );
+    release();
+    release(); // twice is harmless
+    const again = await reserveDiskSpace(dir, size * 2, false);
+    again();
+  });
+
+  it('refuses videos over 3 hours or larger than 4K before encoding', () => {
+    expect(
+      overVideoLimits({ width: 1920, height: 1080, duration: 3600 }),
+    ).toBeNull();
+    expect(
+      overVideoLimits({ width: 2160, height: 3840, duration: 60 }),
+    ).toBeNull();
+    expect(
+      overVideoLimits({ width: 1920, height: 1080, duration: 3 * 3600 + 60 }),
+    ).toMatch(/181 minutes long; the limit is 180/);
+    expect(
+      overVideoLimits({ width: 7680, height: 4320, duration: 60 }),
+    ).toMatch(/7680×4320/);
+  });
+
+  it('kills a tool that runs past its time limit', async () => {
+    const started = Date.now();
+    await expect(run('sleep', ['5'], 200)).rejects.toThrow(/time limit/);
+    expect(Date.now() - started).toBeLessThan(3000);
+    await expect(run('echo', ['ok'], 5000)).resolves.toBe('ok\n');
+  });
+
+  it('shares the CPUs between the transcodes that may run at once, and bounds each run', () => {
+    expect(ffmpegThreads(2, 5)).toBe(1); // t4g.small: 2 transcodes, 1 thread each
+    expect(ffmpegThreads(4, 5)).toBe(2);
+    expect(ffmpegThreads(8, 1)).toBe(8);
+    expect(encodeTimeoutMs(0)).toBe(30 * 60_000);
+    expect(encodeTimeoutMs(3600)).toBe(4 * 3600_000);
   });
 
   it('gives up on garbage: failed status, original deleted, nothing left under hls/', async () => {

@@ -17,6 +17,7 @@ import { iso8601, routeId } from '../common/http/laravel';
 import { Role } from '../common/roles';
 import { validateBody } from '../common/http/validation';
 import { SubscribedGuard } from '../student/subscribed.guard';
+import { PlanFeatureGuard } from '../billing/plan-feature.guard';
 import { AiService } from './ai.service';
 
 class StartSessionDto {
@@ -49,7 +50,8 @@ const messageJson = (m: {
  */
 @Controller('student/ai')
 @Roles(Role.Student)
-@UseGuards(SubscribedGuard)
+// not in legacy (2026-11-29): Individual Basic doesn't include the AI tutor (403 plan_upgrade_required).
+@UseGuards(SubscribedGuard, PlanFeatureGuard('ai_tutor'))
 export class AiController {
   constructor(private readonly ai: AiService) {}
 

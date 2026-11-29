@@ -322,11 +322,36 @@ export class SchoolWebController {
     const countOfSyllabus = new Map(
       counts.map((c) => [String(c.syllabus_id), c.n]),
     );
+    // not in legacy (2026-11-29): each syllabus's subjects with their content, for the cards.
+    const { rows: subjectRows } = await this.db.execute<{
+      syllabus_id: string;
+      id: string;
+      name: string;
+      icon: string | null;
+      chapters: number;
+      lessons: number;
+    }>(sql`
+      select s.syllabus_id::text, s.id::text, s.name, s.icon,
+        (select count(*)::int from chapters ch where ch.subject_id = s.id) as chapters,
+        (select count(*)::int from lessons l join chapters ch on ch.id = l.chapter_id where ch.subject_id = s.id and l.is_published) as lessons
+      from subjects s where s.school_id is null and s.syllabus_id is not null
+      order by s.sort_order, s.name`);
+    const subjectsOf = (id: bigint) =>
+      subjectRows
+        .filter((r) => r.syllabus_id === String(id))
+        .map((r) => ({
+          id: Number(r.id),
+          name: r.name,
+          icon: r.icon,
+          chapters: r.chapters,
+          lessons: r.lessons,
+        }));
     return ok({
       school: { id: school.id, slug: school.slug, name: school.name },
       syllabi: syllabi.map((s) => ({
         ...toModel('syllabi', s),
         subjects_count: countOfSyllabus.get(String(s.id)) ?? 0,
+        subjects: subjectsOf(s.id), // not in legacy (2026-11-29)
       })),
       opted_ids: opted.map((o) => o.syllabus_id),
     });

@@ -182,6 +182,12 @@ describe('Content, catalogue and school web features (e2e)', () => {
       'The student id field is required when parent id is not present.',
     ]);
     const syllabi = await get('admin', '/admin/syllabi').expect(200);
+    // not in legacy (2026-11-29): each syllabus lists its platform subjects, matching the count.
+    for (const y of syllabi.body.data.syllabi as {
+      subjects: unknown[];
+      subjects_count: number;
+    }[])
+      expect(y.subjects).toHaveLength(y.subjects_count);
     expect(Object.keys(syllabi.body.data)).toEqual([
       'school',
       'syllabi',

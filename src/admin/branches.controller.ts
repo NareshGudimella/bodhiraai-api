@@ -1,3 +1,10 @@
+import { TokenService } from '../auth/token.service';
+import { AuditService } from '../cms/audit.service';
+import { Client, type ClientInfo } from '../common/decorators/client.decorator';
+import { RateLimit } from '../common/decorators/rate-limit';
+import { ApiException } from '../common/http/api.exception';
+import { issueImpersonation } from '../super/impersonation.controller';
+import { adminLoginAsEnabled } from './login-as';
 import {
   Body,
   Controller,
@@ -12,7 +19,7 @@ import {
 import { and, eq, isNull } from 'drizzle-orm';
 import { CurrentUser, Roles } from '../common/decorators/auth.decorators';
 import { ok } from '../common/http/api-response';
-import { forbidden } from '../common/http/laravel';
+import { forbidden, modelNotFound, routeId } from '../common/http/laravel';
 import { laravelValidate } from '../common/http/laravel-validator';
 import { Role } from '../common/roles';
 import { DB, type Db } from '../db/db';
@@ -34,6 +41,8 @@ export class BranchesController {
   constructor(
     private readonly branches: BranchesService,
     @Inject(DB) private readonly db: Db,
+    private readonly tokens: TokenService,
+    private readonly audit: AuditService,
   ) {}
 
   private async school(admin: users) {
@@ -52,9 +61,20 @@ export class BranchesController {
   @Get()
   async list(@CurrentUser() admin: users) {
     const school = await this.school(admin);
+    const list = await this.branches.list(school);
+    const { managers, unassigned } = await this.branches.overview(
+      school,
+      list.map((b) => b.id),
+    );
     return ok({
       max_branches: school.max_branches,
-      branches: (await this.branches.list(school)).map(branchResource),
+      branches: list.map((b) => ({
+        ...branchResource(b),
+        // not in legacy (2026-11-29).
+        managers: managers.filter((m) => m.branch_id === b.id),
+      })),
+      unassigned, // not in legacy (2026-11-29)
+      login_as: adminLoginAsEnabled(school), // not in legacy (2026-11-29)
     });
   }
 
@@ -65,6 +85,46 @@ export class BranchesController {
     return ok(
       branchResource(await this.branches.create(school, data)),
       'Branch created.',
+    );
+  }
+
+  /**
+   * not in legacy (2026-11-29): "Login as" one of the institution's branch managers,
+   * when a super admin has allowed it for this institution. Same 1-hour, audited token
+   * as the super admin's.
+   */
+  @Post('managers/:user/impersonate')
+  @HttpCode(200)
+  @RateLimit(20, 'user')
+  async impersonate(
+    @CurrentUser() admin: users,
+    @Param('user') raw: string,
+    @Client() client: ClientInfo,
+  ) {
+    const school = await this.school(admin);
+    if (!adminLoginAsEnabled(school))
+      throw new ApiException(
+        'Login as is not enabled for your institution. Ask the Bodhira team.',
+        403,
+        'login_as_disabled',
+      );
+    return ok(
+      await issueImpersonation(
+        this.db,
+        this.tokens,
+        this.audit,
+        admin,
+        routeId(raw, 'User'),
+        client,
+        (target) => {
+          // Anyone else 404s, so other accounts can't be probed.
+          if (
+            target.school_id !== school.id ||
+            (target.role as Role) !== Role.BranchManager
+          )
+            throw modelNotFound('User', target.id);
+        },
+      ),
     );
   }
 

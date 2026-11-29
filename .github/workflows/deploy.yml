@@ -15,6 +15,7 @@
 #   variable WORKER_SSH_HOST, WORKER_SSH_USER, WORKER_SSH_KNOWN_HOSTS, WORKER_SSH_PORT (optional, 22)
 #   variable DEPLOY_PATH             the worker's app folder (holds its .env)
 #   variable AWS_ROLE_ARN, AWS_REGION, EB_APPLICATION, EB_ENVIRONMENT
+#   variable WORKER_INSTANCE_ID      optional: the worker's EC2 id; applies its limits (DEPLOY.md §4)
 name: Deploy
 on:
   workflow_run:
@@ -63,6 +64,22 @@ jobs:
           [ -n "$DATABASE_URL" ] || { echo "::error::Missing MIGRATE_DATABASE_URL: set it in the production environment"; exit 1; }
           npm run db:migrate
 
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      # 2026-11-29: swap, memory/CPU caps and standard CPU credits for the t4g.small worker
+      # (DEPLOY.md §4). Idempotent, never restarts the worker. A failure is a warning: the
+      # deploy goes on with the limits it had.
+      - name: Worker host limits
+        if: vars.WORKER_INSTANCE_ID != ''
+        continue-on-error: true
+        env:
+          ID: ${{ vars.WORKER_INSTANCE_ID }}
+          DEPLOY_USER: ${{ vars.WORKER_SSH_USER }}
+        run: scripts/apply-worker-limits.sh "$ID" "$DEPLOY_USER" || { echo "::warning::Worker host limits not applied (see the log above)"; exit 1; }
+
       - name: SSH setup (worker)
         env:
           KEY: ${{ secrets.WORKER_SSH_KEY }}
@@ -94,11 +111,6 @@ jobs:
         run: |
           [ -n "$DEPLOY_PATH" ] || { echo "::error::Missing DEPLOY_PATH: set it in the production environment"; exit 1; }
           scripts/deploy-worker.sh worker "$SHA"
-
-      - uses: aws-actions/configure-aws-credentials@v4
-        with:
-          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
-          aws-region: ${{ vars.AWS_REGION }}
 
       - name: Web API (Elastic Beanstalk)
         env:

@@ -78,6 +78,56 @@ describe('Teacher, parent, chat, notifications (e2e)', () => {
     await get('student', '/teacher/home').expect(403);
   });
 
+  // not in legacy (2026-11-29): the teacher panel's overview, students, grading and reports.
+  it("gives a teacher their classes' overview, students, insights and grading queue", async () => {
+    const overview = (await get('teacher', '/teacher/overview').expect(200))
+      .body.data as { id: number; label: string }[];
+    expect(overview.map((c) => c.id)).toContain(1);
+    expect(Object.keys(overview[0])).toEqual(
+      expect.arrayContaining(['attendance_30d_percent', 'pending_grading']),
+    );
+    const students = (await get('teacher', '/teacher/students').expect(200))
+      .body.data as { class: { id: number } }[];
+    expect(
+      students.every((s) => overview.some((c) => c.id === s.class.id)),
+    ).toBe(true);
+    const insights = (
+      await get('teacher', '/teacher/classes/1/insights').expect(200)
+    ).body.data;
+    expect(insights.attendance_14d).toHaveLength(14);
+    const queue = (
+      await get('teacher', '/teacher/submissions?status=pending').expect(200)
+    ).body;
+    expect(Object.keys(queue.meta)).toEqual(
+      expect.arrayContaining(['total', 'pending', 'graded']),
+    );
+    expect(queue.meta.total).toBe(queue.meta.pending);
+    await get('teacher', '/teacher/classes/999/insights').expect(404);
+    await get('student', '/teacher/overview').expect(403);
+    await get('parent', '/teacher/submissions').expect(403);
+  });
+
+  // not in legacy (2026-11-29): quiz endpoints also answer under the UI's "tests" name.
+  it('serves the same data under tests/ and quizzes/', async () => {
+    for (const [who, base] of [
+      ['student', '/student'],
+      ['teacher', '/teacher'],
+    ]) {
+      const old = (await get(who, `${base}/quizzes`).expect(200)).body;
+      const now = (await get(who, `${base}/tests`).expect(200)).body;
+      expect(now).toEqual(old);
+    }
+    const [first] = (await get('student', '/student/tests').expect(200)).body
+      .data as { id: number }[];
+    if (first)
+      expect(
+        (await get('student', `/student/tests/${first.id}`).expect(200)).body,
+      ).toEqual(
+        (await get('student', `/student/quizzes/${first.id}`).expect(200)).body,
+      );
+    await get('parent', '/student/tests').expect(403);
+  });
+
   it('links parents only to their own children', async () => {
     await get('parent', '/parent/children/4').expect(200);
     expect(
@@ -94,6 +144,35 @@ describe('Teacher, parent, chat, notifications (e2e)', () => {
     await get('teacher', '/chat').expect(200);
     await get('parent', '/chat/contacts').expect(200);
     await get('student', '/chat').expect(403);
+  });
+
+  // not in legacy (2026-11-29): a parent sees each child's progress, class and report card.
+  it("shows a parent their child's progress, class and report, and no one else's", async () => {
+    const kids = (await get('parent', '/parent/children').expect(200)).body
+      .data as { id: number }[];
+    const kid = kids[0].id;
+    const progress = (
+      await get('parent', `/parent/children/${kid}/progress`).expect(200)
+    ).body.data;
+    expect(Object.keys(progress)).toContain('activity_30d');
+    const cls = (
+      await get('parent', `/parent/children/${kid}/class`).expect(200)
+    ).body.data as { label: string; subjects: unknown[] }[];
+    expect(Array.isArray(cls)).toBe(true);
+    const pdf = await get('parent', `/parent/children/${kid}/report`).expect(
+      200,
+    );
+    expect(pdf.headers['content-type']).toMatch(/application\/pdf/);
+    // Student 14 isn't their child (as in the older child pages' test).
+    await get('parent', '/parent/children/14/progress').expect(403);
+    await get('parent', '/parent/children/14/class').expect(403);
+    await get('parent', '/parent/children/14/report').expect(403);
+    const me = (await get('student', '/auth/me').expect(200)).body.data as {
+      id: number;
+    };
+    expect(kids.some((k) => k.id === me.id)).toBe(true);
+    await get('parent', '/parent/children/999999999/progress').expect(404);
+    await get('student', `/parent/children/${kid}/progress`).expect(403);
   });
 
   it('paginates notifications with unread count', async () => {

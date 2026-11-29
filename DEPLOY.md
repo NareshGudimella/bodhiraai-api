@@ -64,7 +64,7 @@ ffmpeg -version && ffprobe -version
 #   tar xf ffmpeg-release-arm64-static.tar.xz && sudo cp ffmpeg-*-static/{ffmpeg,ffprobe} /usr/local/bin/
 ```
 
-CPU sizing: transcoding is CPU-bound. A `t4g.small` (2 vCPU, burstable) makes a 10-minute 1080p lesson in roughly real time or slower (x264 `veryfast`, both renditions one after the other) and runs out of CPU credits under a steady stream of uploads: it is fine for occasional uploads. For regular use pick `c7g.large` or bigger, and set `WORKER_CONCURRENCY=1` (or 2) so one transcode does not starve the other jobs. The original is streamed from R2 to a temp file and the HLS output is uploaded from disk file by file (nothing is held in memory); `/tmp` needs about 2.5 times the original (original plus ~1.5x output, removed afterwards) and the job fails with a clear message when it does not fit. Sources up to 5 GB therefore need **at least 40 GB gp3** (OS, Redis and headroom included); long transcodes (hours for a 5 GB 1080p source on a small instance) are expected. These sizing figures are estimates, not measured on that instance.
+CPU sizing: transcoding is CPU-bound. A `t4g.small` (2 vCPU, burstable) makes a 10-minute 1080p lesson in roughly real time or slower (x264 `veryfast`, both renditions one after the other) and runs out of CPU credits under a steady stream of uploads: it is fine for occasional uploads (the plan: a few upload days a month). Since 2026-11-29 transcodes may use at most **half the worker's slots** (`WORKER_CONCURRENCY` 5 → 2 transcodes; the other slots stay free for emails, invoices and notifications), each ffmpeg gets `cpus ÷ transcodes` threads (1 on a t4g.small) at low CPU priority (nice 10), a run is killed after 4× the video's length (at least 30 min), and videos over 3 hours or larger than 4K are refused before encoding (the reason shows in the panel's Video processing page). Keep `WORKER_CONCURRENCY` at 5 on a t4g.small. The original is streamed from R2 to a temp file and the HLS output is uploaded from disk file by file (nothing is held in memory); `/tmp` needs about 2.5 times the original (original plus ~1.5x output, removed afterwards) and the job fails with a clear message when it does not fit. Sources up to 5 GB therefore need **at least 40 GB gp3** (OS, Redis and headroom included); long transcodes (hours for a 5 GB 1080p source on a small instance) are expected. These sizing figures are estimates, not measured on that instance.
 
 **Redis** (jobs must survive a restart, so AOF persistence is on):
 
@@ -87,6 +87,13 @@ redis6-cli -a '<strong-password>' --no-auth-warning config get appendonly   # �
 
 - `REDIS_URL` is `redis://:<password>@<private-ip>:6379` on Beanstalk and `redis://:<password>@127.0.0.1:6379` on the worker. Use a password without `@`, `:` or `/` (`openssl rand -hex 32`). shortcut: plain TCP inside the VPC (no TLS); upgrade with Redis TLS (`tls-port`) and `rediss://` if the network can't be trusted.
 - **Backups:** the AOF file is in `/var/lib/redis6`. Take daily EBS snapshots of the volume (Data Lifecycle Manager); a lost Redis loses queued jobs and resets rate-limit counters, nothing else.
+- **External (managed) Redis instead (2026-11-29):** ElastiCache, Redis Cloud, Upstash or similar replaces the Redis above; the worker host then only runs the worker and ffmpeg. Requirements:
+  - **a single endpoint, not cluster mode** (BullMQ and the rate limiter use one connection);
+  - **`maxmemory-policy noeviction`** (the API warns at start otherwise) and persistence on (AOF or the provider's equivalent);
+  - **TLS when the traffic leaves the VPC**: `REDIS_URL=rediss://:<password>@<host>:<port>` (or `rediss://<user>:<password>@…` with ACL users). URL-encode a password that has `@`, `:` or `/`;
+  - the same region as Beanstalk; allow the Beanstalk and worker security groups (or their NAT addresses) only.
+  - Several environments on one Redis: give each its own `BULLMQ_PREFIX` (it prefixes the job queue and the rate-limit counters). Each API and worker of one environment must use the same value.
+  - Check: the API's startup line reads `Redis: connected <host>:<port> … maxmemory-policy noeviction`, and `/health` (with `X-Proxy-Secret`) reports `checks.redis.status: up`.
 - **If Redis is down:** rate limits are counted per instance in memory (logged at most once a minute), and jobs run inline in the API instance that wanted them (emails, invoices, notifications, video deletes, as before). Lesson videos are **not** transcoded there (no ffmpeg on Beanstalk): the lesson stays `processing` with its original kept, and the worker's sweep (at start and every 5 minutes) queues it once Redis is back. Nothing fails; deep `/health` answers 503 `degraded`.
 
 **The worker** runs under PM2 as the deploy user, from the release directory of the current deploy (section 6), with `ecosystem.worker.config.js`. The web API is not here: it runs on Elastic Beanstalk.
@@ -102,6 +109,37 @@ pm2 install pm2-logrotate
 ```
 
 The first `scripts/deploy.sh` starts the worker and `pm2 save`s it, so it comes back after a reboot.
+
+**Limits for transcoding on the t4g.small (2026-11-29): applied by the deploy workflow.** The "Worker host limits" step (`scripts/apply-worker-limits.sh`) runs on every deploy when the `WORKER_INSTANCE_ID` variable is set. It is idempotent and never restarts the worker, and a failure is only a warning. It:
+
+1. switches the instance to **standard** CPU credits;
+2. runs `scripts/worker-host-limits.sh` **as root through AWS Systems Manager** (no sudo for the SSH deploy user, which can write the release folder): a 2 GB `/swapfile` (skipped when `/` has under 6 GB free) with `vm.swappiness=10`, and `MemoryHigh=1200M`, `MemoryMax=1500M`, `CPUWeight=50` on `pm2-<deploy-user>.service` (`systemctl set-property`: live and kept across reboots).
+
+`ecosystem.worker.config.js` holds the rest: `max_memory_restart: 600M`, `--max-old-space-size=448`, crash backoff.
+
+One-time setup for that step:
+
+- GitHub → Settings → Environments → production: variable `WORKER_INSTANCE_ID` (`i-…`). `WORKER_SSH_USER` is already set; the unit is `pm2-<that user>.service`, from `pm2 startup` above.
+- The instance in Systems Manager: the SSM agent (preinstalled on Amazon Linux 2023) and an instance profile with the managed policy `AmazonSSMManagedInstanceCore`. Check: `aws ssm describe-instance-information --filters Key=InstanceIds,Values=<id>` lists it as `Online`. A private subnet needs a NAT gateway or the `ssm`, `ssmmessages` and `ec2messages` VPC endpoints.
+- The deploy role (`AWS_ROLE_ARN`) may also:
+
+```json
+{
+  "Effect": "Allow",
+  "Action": ["ec2:ModifyInstanceCreditSpecification", "ssm:SendCommand"],
+  "Resource": [
+    "arn:aws:ec2:<region>:<account>:instance/<worker-instance-id>",
+    "arn:aws:ssm:<region>::document/AWS-RunShellScript"
+  ]
+},
+{ "Effect": "Allow", "Action": "ssm:GetCommandInvocation", "Resource": "*" }
+```
+
+By hand instead (no Systems Manager): `sudo bash scripts/worker-host-limits.sh <deploy-user>` on the host, and `aws ec2 modify-instance-credit-specification --instance-credit-specifications 'InstanceId=<id>,CpuCredits=standard'`.
+
+- Over `MemoryHigh` the kernel slows the group down; at `MemoryMax` it kills a process in it (normally the largest, an ffmpeg): that attempt fails and is retried, the host stays up. `CPUWeight=50` lets Redis and sshd win when the CPU is contended.
+- **CPU credits:** check `CPUCreditBalance` in CloudWatch on upload days; at zero, encodes run at the baseline (20 % of a vCPU) and take much longer.
+- **Deploys during an upload day:** look at the panel's Video processing page first. A deploy stops the worker after 120 s; a transcode still running then starts again from the beginning, and a transcode cut off twice (deploy or crash) is failed (`maxStalledCount` 1), so its lesson needs a new upload.
 
 **`APP_TYPE`** picks the role of the one build: `WEB` (the default; Beanstalk, nothing to set) serves the HTTP API, `WORKER` runs the background jobs (`ecosystem.worker.config.js` sets it). Any other value refuses to start.
 

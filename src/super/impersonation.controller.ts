@@ -20,6 +20,65 @@ export const IMPERSONATION_TTL_MS = 60 * 60 * 1000;
 export const IMPERSONATION_DEVICE = 'impersonation';
 
 /**
+ * Checks, issues and audits a "Login as" token for `id`. `allowed` adds the caller's own
+ * rule (an institution admin: a branch manager of its school); it runs after the 404.
+ */
+export async function issueImpersonation(
+  db: Db,
+  tokens: TokenService,
+  audit: AuditService,
+  admin: users,
+  id: bigint,
+  client: ClientInfo,
+  allowed?: (target: users) => void,
+) {
+  const target = await db.query.users.findFirst({
+    where: eq(usersTable.id, id),
+    with: { schools: true, branches: true },
+  });
+  if (!target) throw modelNotFound('User', id);
+  allowed?.(target);
+  if (target.id === admin.id)
+    throw new ApiException(
+      'You are already signed in as yourself.',
+      422,
+      'impersonate_self',
+    );
+  if ((target.role as Role) === Role.SuperAdmin)
+    throw new ApiException(
+      "Super admin accounts can't be signed in as.",
+      403,
+      'impersonate_super_admin',
+    );
+  if (target.status !== 'active')
+    throw new ApiException(
+      'Only active accounts can be signed in as.',
+      422,
+      'impersonate_inactive',
+    );
+
+  const token = await tokens.issue(
+    target,
+    IMPERSONATION_DEVICE,
+    abilitiesFor(target.role),
+    IMPERSONATION_TTL_MS,
+  );
+  const tokenId = BigInt(token.split('|', 1)[0]);
+  await audit.log(
+    admin,
+    client,
+    'user.impersonate',
+    { type: 'App\\Models\\User', id: target.id },
+    { role: target.role, token_id: Number(tokenId) },
+  );
+  return {
+    token,
+    user: userResource(target),
+    expires_at: iso8601(new Date(Date.now() + IMPERSONATION_TTL_MS)),
+  };
+}
+
+/**
  * not in legacy (2026-11-29): "Login as". A super admin gets a short-lived token
  * for another account to see the app as they do. security: never for another
  * super admin, yourself or an account that isn't active; every use is audited
@@ -74,49 +133,15 @@ export class ImpersonationController {
     @Param('user') raw: string,
     @Client() client: ClientInfo,
   ) {
-    const id = routeId(raw, 'User');
-    const target = await this.db.query.users.findFirst({
-      where: eq(usersTable.id, id),
-      with: { schools: true, branches: true },
-    });
-    if (!target) throw modelNotFound('User', id);
-    if (target.id === admin.id)
-      throw new ApiException(
-        'You are already signed in as yourself.',
-        422,
-        'impersonate_self',
-      );
-    if ((target.role as Role) === Role.SuperAdmin)
-      throw new ApiException(
-        "Super admin accounts can't be signed in as.",
-        403,
-        'impersonate_super_admin',
-      );
-    if (target.status !== 'active')
-      throw new ApiException(
-        'Only active accounts can be signed in as.',
-        422,
-        'impersonate_inactive',
-      );
-
-    const token = await this.tokens.issue(
-      target,
-      IMPERSONATION_DEVICE,
-      abilitiesFor(target.role),
-      IMPERSONATION_TTL_MS,
+    return ok(
+      await issueImpersonation(
+        this.db,
+        this.tokens,
+        this.audit,
+        admin,
+        routeId(raw, 'User'),
+        client,
+      ),
     );
-    const tokenId = BigInt(token.split('|', 1)[0]);
-    await this.audit.log(
-      admin,
-      client,
-      'user.impersonate',
-      { type: 'App\\Models\\User', id: target.id },
-      { role: target.role, token_id: Number(tokenId) },
-    );
-    return ok({
-      token,
-      user: userResource(target),
-      expires_at: iso8601(new Date(Date.now() + IMPERSONATION_TTL_MS)),
-    });
   }
 }

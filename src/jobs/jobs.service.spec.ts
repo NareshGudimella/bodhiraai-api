@@ -1,5 +1,5 @@
-import { UnrecoverableError, type Job } from 'bullmq';
-import { JOB_POLICY, JobsService, logSafe } from './jobs.service';
+import { DelayedError, UnrecoverableError, type Job } from 'bullmq';
+import { heavySlots, JOB_POLICY, JobsService, logSafe } from './jobs.service';
 
 /** A JobsService with a fake queue (as with REDIS_URL), or none (inline). */
 function service(queue?: { add: jest.Mock }) {
@@ -158,6 +158,50 @@ describe('JobsService', () => {
       await expect(svc.process(job('nope', 0))).rejects.toBeInstanceOf(
         UnrecoverableError,
       );
+    });
+  });
+
+  // not in legacy (2026-11-29): video transcodes get half the worker's slots.
+  describe('heavy jobs (video transcodes)', () => {
+    it('get half the slots, at least one', () => {
+      expect([1, 2, 3, 4, 5, 10].map(heavySlots)).toEqual([1, 1, 1, 2, 2, 5]);
+    });
+
+    it('wait (delayed, no attempt used) while their share is busy; light jobs always run', async () => {
+      const svc = service();
+      (svc as unknown as { heavyLimit: number }).heavyLimit = 1;
+      let open!: () => void;
+      const gate = new Promise<void>((r) => (open = r));
+      svc.handle('video-transcode', () => gate);
+      const light = jest.fn(() => Promise.resolve());
+      svc.handle('notifications', light);
+      const heavy = (id: string) => {
+        const delay = jest.fn(() => Promise.resolve());
+        const j = {
+          ...job('video-transcode', 0),
+          id,
+          moveToDelayed: delay,
+        } as unknown as Job;
+        return { j, delay };
+      };
+
+      const first = heavy('v-1');
+      const running = svc.process(first.j, 'tok');
+      const second = heavy('v-2');
+      await expect(svc.process(second.j, 'tok2')).rejects.toBeInstanceOf(
+        DelayedError,
+      );
+      expect(second.delay).toHaveBeenCalledWith(expect.any(Number), 'tok2');
+      expect(first.delay).not.toHaveBeenCalled();
+      await svc.process(job('notifications', 0), 't3');
+      expect(light).toHaveBeenCalled();
+
+      open();
+      await running;
+      // The slot is free again.
+      const third = heavy('v-3');
+      await svc.process(third.j, 'tok3');
+      expect(third.delay).not.toHaveBeenCalled();
     });
   });
 

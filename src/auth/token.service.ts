@@ -143,6 +143,45 @@ export class TokenService {
     return lastUsed + MOBILE_IDLE_TTL_MS >= now;
   }
 
+  /** not in legacy (2026-11-29): the user's live sessions, newest use first (Settings → Sessions). */
+  async sessions(userId: bigint) {
+    const rows = await this.db.query.personal_access_tokens.findMany({
+      where: and(
+        eq(personal_access_tokens.tokenable_type, USER_MORPH),
+        eq(personal_access_tokens.tokenable_id, userId),
+      ),
+      columns: {
+        id: true,
+        name: true,
+        last_used_at: true,
+        created_at: true,
+        expires_at: true,
+      },
+    });
+    return rows
+      .filter((r) => this.isLive(r))
+      .sort(
+        (a, b) =>
+          (b.last_used_at ?? b.created_at ?? new Date(0)).getTime() -
+          (a.last_used_at ?? a.created_at ?? new Date(0)).getTime(),
+      );
+  }
+
+  /** not in legacy (2026-11-29): ends one of the user's own sessions; false when it isn't theirs. */
+  async revokeOwn(userId: bigint, tokenId: bigint) {
+    const gone = await this.db
+      .delete(personal_access_tokens)
+      .where(
+        and(
+          eq(personal_access_tokens.id, tokenId),
+          eq(personal_access_tokens.tokenable_type, USER_MORPH),
+          eq(personal_access_tokens.tokenable_id, userId),
+        ),
+      )
+      .returning({ id: personal_access_tokens.id });
+    return gone.length > 0;
+  }
+
   revoke(tokenId: bigint) {
     return this.db
       .delete(personal_access_tokens)

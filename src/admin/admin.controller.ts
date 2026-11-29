@@ -16,7 +16,14 @@ import { CurrentUser, Roles } from '../common/decorators/auth.decorators';
 import { ok } from '../common/http/api-response';
 import { ApiException } from '../common/http/api.exception';
 import { AdminContentService } from './admin-content.service';
-import { modelNotFound, routeId } from '../common/http/laravel';
+import { iso8601, modelNotFound, routeId } from '../common/http/laravel';
+import { userRowDetails } from './user-row-details';
+import { userInsights } from './user-insights';
+import {
+  classInsights,
+  classesOverview,
+  subjectsOverview,
+} from './academics-insights';
 import { laravelValidate } from '../common/http/laravel-validator';
 import { pageFrom, pageMeta } from '../common/http/paginate';
 import { Role, RoleGroups } from '../common/roles';
@@ -143,6 +150,16 @@ export class AdminController {
       q: ['nullable', 'string', 'max:120'],
       per_page: ['nullable', 'integer', 'min:1', 'max:100'],
       branch_id: ['nullable', 'integer', 'min:1', `max:${ID_MAX}`], // not in legacy
+      // not in legacy (2026-11-29)
+      status: ['nullable', 'in:active,inactive'],
+      activity: ['nullable', 'in:active_7d,inactive_30d,never'],
+      sort: ['nullable', 'in:name,newest,last_active'],
+      // A class id, or 'none' for students in no class.
+      class_id: ['nullable', 'regex:/^(none|[1-9][0-9]{0,17})$/'],
+      // 'none': students with no parent linked, parents with no child linked.
+      link: ['nullable', 'in:none'],
+      // Students in a class of that academic year (classes.academic_year, e.g. 2026-27).
+      academic_year: ['nullable', 'regex:/^[0-9]{4}-[0-9]{2}$/'],
     });
     const perPage = data.per_page ? Number(data.per_page) : 20;
     const page = pageFrom(query.page);
@@ -153,7 +170,16 @@ export class AdminController {
       perPage,
       page,
       data.branch_id ? BigInt(data.branch_id as string) : null,
+      {
+        status: data.status as string | null,
+        activity: data.activity as string | null,
+        sort: data.sort as string | null,
+        classId: (data.class_id as string | null) ?? null,
+        link: (data.link as string | null) ?? null,
+        academicYear: (data.academic_year as string | null) ?? null,
+      },
     );
+    const details = await userRowDetails(this.db, items);
     return ok(
       items.map((u) => ({
         id: u.id,
@@ -168,6 +194,10 @@ export class AdminController {
         branch: u.branches ?? null, // not in legacy
         // not in legacy API: the Blade list shows avatars (signed: security: not in legacy)
         avatar: signedFileUrl(u.avatar),
+        // not in legacy (2026-11-29): sign-in, join date and the role's details.
+        last_login_at: iso8601(u.last_login_at),
+        created_at: iso8601(u.created_at),
+        ...details.get(u.id),
       })),
       null,
       pageMeta(page, perPage, total),
@@ -201,6 +231,14 @@ export class AdminController {
   }
 
   /** New (not in the legacy API): one user for the web edit form (legacy userEdit page). */
+  /** not in legacy (2026-11-29): the profile page's summary for one account. */
+  @Get('users/:user/insights')
+  async userInsights(@CurrentUser() user: users, @Param('user') raw: string) {
+    const u = await this.findUser(raw);
+    await guardSameSchoolUser(this.db, user, u);
+    return ok(await userInsights(this.db, u));
+  }
+
   @Get('users/:user')
   async user(@CurrentUser() user: users, @Param('user') raw: string) {
     const u = await this.findUser(raw);
@@ -254,6 +292,10 @@ export class AdminController {
   @Get('classes')
   async classes(@CurrentUser() user: users) {
     const rows = await this.admin.classes(user);
+    const overview = await classesOverview(
+      this.db,
+      rows.map((c) => c.id),
+    );
     return ok(
       rows.map((c) => ({
         id: c.id,
@@ -267,6 +309,7 @@ export class AdminController {
         branch: c.branches ?? null, // not in legacy
         students_count: c.students_count,
         subjects_count: c.subjects_count,
+        ...overview.get(c.id), // not in legacy (2026-11-29)
       })),
     );
   }
@@ -297,6 +340,30 @@ export class AdminController {
    * New (not in the legacy API): what can be added to a class, from the legacy
    * web AdminService::classDetail (available_students / available_subjects / teachers).
    */
+  /** not in legacy (2026-11-29): change the class teacher or academic year. */
+  @Patch('classes/:class')
+  async updateClass(
+    @CurrentUser() user: users,
+    @Param('class') raw: string,
+    @Body() body: unknown,
+  ) {
+    const c = await this.findClass(raw);
+    const data = await laravelValidate(this.db, body, {
+      class_teacher_id: ['nullable', 'integer', 'min:1', `max:${ID_MAX}`],
+      academic_year: ['nullable', 'string', 'max:9'],
+    });
+    await this.admin.updateClass(user, c, data);
+    return ok(null, 'Class updated.');
+  }
+
+  /** not in legacy (2026-11-29): the class page's attendance, students, subjects and coursework. */
+  @Get('classes/:class/insights')
+  async classInsights(@CurrentUser() user: users, @Param('class') raw: string) {
+    const c = await this.findClass(raw);
+    guardSameSchool(user, c);
+    return ok(await classInsights(this.db, c.id));
+  }
+
   @Get('classes/:class/options')
   async classOptions(@CurrentUser() user: users, @Param('class') raw: string) {
     const c = await this.findClass(raw);
@@ -447,8 +514,17 @@ export class AdminController {
   }
 
   @Get('subjects')
-  async subjects(@CurrentUser() user: users) {
-    const rows = await this.admin.subjects(user);
+  async subjects(
+    @CurrentUser() user: users,
+    @Query('include') include?: string,
+  ) {
+    // not in legacy (2026-11-29): `?include=curricula` adds the subscribed syllabuses' subjects.
+    const rows = await this.admin.subjects(user, include === 'curricula');
+    const overview = await subjectsOverview(
+      this.db,
+      rows.map((s) => s.id),
+      this.admin.schoolStudentIds(user),
+    );
     return ok(
       rows.map((s) => ({
         id: s.id,
@@ -461,6 +537,11 @@ export class AdminController {
         is_active: s.is_active,
         description: s.description, // not in legacy API: the web edit form needs it
         chapters_count: s.chapters_count,
+        ...overview.get(s.id), // not in legacy (2026-11-29)
+        // not in legacy (2026-11-29): where it comes from, for the per-board view.
+        source: s.school_id === null ? 'curriculum' : 'school',
+        board: s.syllabi?.board ?? null,
+        syllabus: s.syllabi ? { id: s.syllabi.id, name: s.syllabi.name } : null,
       })),
     );
   }

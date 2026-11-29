@@ -48,7 +48,8 @@ export class RedisThrottlerStorage
 
   constructor(url: string) {
     this.redis = new Redis(url, {
-      keyPrefix: 'bodhira:throttle:',
+      // Same prefix as the job queue (BULLMQ_PREFIX), so environments sharing one external Redis keep their own counters.
+      keyPrefix: `${process.env.BULLMQ_PREFIX || 'bodhira'}:throttle:`,
       // Fail fast while disconnected instead of queueing requests.
       enableOfflineQueue: false,
       maxRetriesPerRequest: 1,

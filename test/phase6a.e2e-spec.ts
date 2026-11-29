@@ -77,6 +77,23 @@ describe('CMS (e2e)', () => {
       'Blog posts',
     ]);
     expect(cm.body.data.recent_messages).toEqual([]);
+    // not in legacy (2026-11-29): the opt-in overview; the plain response keeps its legacy keys.
+    expect(cm.body.data).not.toHaveProperty('overview');
+    const ov = (await get('content', '/cms?with=overview').expect(200)).body
+      .data.overview;
+    expect(ov.collections.map((c: { label: string }) => c.label)).toEqual([
+      'Services',
+      'Features',
+      'Testimonials',
+      'FAQs',
+      'Team',
+      'Categories',
+    ]);
+    expect(Object.keys(ov.seo)).toEqual([
+      'pages_missing_meta',
+      'posts_missing_meta',
+      'posts_without_cover',
+    ]);
     await get('content', '/cms/demos').expect(403);
     await get('content', '/cms/contacts').expect(403);
     await get('content', '/cms/subscribers').expect(403);

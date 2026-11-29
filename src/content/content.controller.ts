@@ -867,7 +867,7 @@ export class ContentController {
     );
   }
 
-  @Get('quizzes')
+  @Get(['quizzes', 'tests'])
   async quizBuilder(
     @CurrentUser() user: users,
     @Query('scope') scope?: unknown,
@@ -990,7 +990,7 @@ export class ContentController {
     });
   }
 
-  @Post('quizzes')
+  @Post(['quizzes', 'tests'])
   async quizStore(@CurrentUser() user: users, @Body() body: unknown) {
     const data = await laravelValidate(this.db, body, QUIZ_RULES);
     const q = await this.content.createQuiz(user, data);
@@ -1000,7 +1000,7 @@ export class ContentController {
     );
   }
 
-  @Get('quizzes/:quiz')
+  @Get(['quizzes/:quiz', 'tests/:quiz'])
   async quizEdit(@CurrentUser() user: users, @Param('quiz') raw: string) {
     const quiz = await this.quiz(raw);
     this.content.guardQuiz(user, quiz);
@@ -1027,7 +1027,7 @@ export class ContentController {
     });
   }
 
-  @Patch('quizzes/:quiz')
+  @Patch(['quizzes/:quiz', 'tests/:quiz'])
   async quizUpdate(
     @CurrentUser() user: users,
     @Param('quiz') raw: string,
@@ -1043,7 +1043,7 @@ export class ContentController {
     return ok({ id: quiz.id, slug: quiz.slug }, 'Quiz updated.');
   }
 
-  @Post('quizzes/:quiz/questions')
+  @Post(['quizzes/:quiz/questions', 'tests/:quiz/questions'])
   async questionStore(
     @CurrentUser() user: users,
     @Param('quiz') raw: string,

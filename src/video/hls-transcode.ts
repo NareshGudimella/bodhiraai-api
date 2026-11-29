@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { mkdtemp, readdir, rm, statfs, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { availableParallelism, setPriority, tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 /**
@@ -60,9 +60,68 @@ export function masterPlaylist(renditions: Rendition[]): string {
 /** The file is not a readable video: retrying cannot help. */
 export class UnreadableVideo extends Error {}
 
-function run(cmd: string, args: string[]): Promise<string> {
+/**
+ * not in legacy (2026-11-29): limits that keep one upload from tying up the worker host
+ * (a t4g.small: 2 vCPU, 2 GB). Checked from ffprobe before any encoding starts.
+ * shortcut: constants, not settings; move them to the panel if schools need longer videos.
+ */
+export const VIDEO_LIMITS = {
+  /** Longest lesson video, seconds (3 hours). */
+  maxSeconds: 3 * 3600,
+  /** Largest frame: 4K UHD, either orientation. */
+  maxLongSide: 3840,
+  maxShortSide: 2160,
+} as const;
+
+/** Why a probed video is refused, or null when it is within VIDEO_LIMITS. */
+export function overVideoLimits(v: {
+  width: number;
+  height: number;
+  duration: number;
+}): string | null {
+  if (v.duration > VIDEO_LIMITS.maxSeconds)
+    return `The video is ${Math.round(v.duration / 60)} minutes long; the limit is ${VIDEO_LIMITS.maxSeconds / 60} minutes.`;
+  const long = Math.max(v.width, v.height);
+  const short = Math.min(v.width, v.height);
+  if (long > VIDEO_LIMITS.maxLongSide || short > VIDEO_LIMITS.maxShortSide)
+    return `The video is ${v.width}×${v.height}; the largest allowed is 4K (${VIDEO_LIMITS.maxLongSide}×${VIDEO_LIMITS.maxShortSide}).`;
+  return null;
+}
+
+/** x264 threads per encode: the host's CPUs shared by the transcodes that may run at once (half the worker's slots). */
+export const ffmpegThreads = (
+  cpus = availableParallelism(),
+  concurrency = Number(process.env.WORKER_CONCURRENCY) || 5,
+) => Math.max(1, Math.floor(cpus / Math.max(1, Math.floor(concurrency / 2))));
+
+/**
+ * Wall-clock limit for one ffmpeg run: four times the video's length, at least
+ * 30 minutes. A hung or runaway encode is killed and the attempt fails (retried).
+ */
+export const encodeTimeoutMs = (durationSec: number) =>
+  Math.max(30 * 60_000, durationSec * 4 * 1000);
+
+/** Below the worker (and the API on the same host) so they stay responsive while ffmpeg runs. */
+const LOW_PRIORITY = 10;
+
+export function run(
+  cmd: string,
+  args: string[],
+  timeoutMs = 60_000,
+): Promise<string> {
   return new Promise((resolve, reject) => {
     const p = spawn(cmd, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    if (p.pid)
+      try {
+        setPriority(p.pid, LOW_PRIORITY);
+      } catch {
+        // Not allowed here: run at normal priority.
+      }
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      p.kill('SIGKILL');
+    }, timeoutMs);
     let out = '';
     let err = '';
     p.stdout.on('data', (d: Buffer) => (out += d.toString()));
@@ -70,14 +129,21 @@ function run(cmd: string, args: string[]): Promise<string> {
       'data',
       (d: Buffer) => (err = (err + d.toString()).slice(-2000)),
     );
-    p.on('error', (e) =>
-      reject(new Error(`${cmd} could not start: ${e.message}`)),
-    );
-    p.on('close', (code) =>
-      code === 0
-        ? resolve(out)
-        : reject(new Error(`${cmd} exited with ${code}: ${err.trim()}`)),
-    );
+    p.on('error', (e) => {
+      clearTimeout(timer);
+      reject(new Error(`${cmd} could not start: ${e.message}`));
+    });
+    p.on('close', (code) => {
+      clearTimeout(timer);
+      if (timedOut)
+        reject(
+          new Error(
+            `${cmd} stopped after ${Math.round(timeoutMs / 60_000)} minutes (time limit)`,
+          ),
+        );
+      else if (code === 0) resolve(out);
+      else reject(new Error(`${cmd} exited with ${code}: ${err.trim()}`));
+    });
   });
 }
 
@@ -135,11 +201,31 @@ export async function assertDiskSpace(
 ) {
   const need = Math.ceil(size * (downloaded ? 2.5 : 1.5));
   const s = await statfs(dir);
-  const free = s.bavail * s.bsize;
+  // not in legacy (2026-11-29): space other transcodes in this process have claimed but not written yet.
+  const free = s.bavail * s.bsize - reservedBytes;
   if (free < need)
     throw new Error(
-      `Not enough free disk space to transcode: ${Math.ceil(need / 1e9)} GB needed in ${dir}, ${Math.floor(free / 1e9)} GB free`,
+      `Not enough free disk space to transcode: ${Math.ceil(need / 1e9)} GB needed in ${dir}, ${Math.floor(Math.max(0, free) / 1e9)} GB free`,
     );
+  return need;
+}
+
+/** Disk space claimed by running transcodes (two may run at once; each checks before the other has written). */
+let reservedBytes = 0;
+
+/** assertDiskSpace, then holds the space until `release()` (call it in `finally`). */
+export async function reserveDiskSpace(
+  dir: string,
+  size: number,
+  downloaded: boolean,
+): Promise<() => void> {
+  const need = await assertDiskSpace(dir, size, downloaded);
+  reservedBytes += need;
+  let done = false;
+  return () => {
+    if (!done) reservedBytes -= need;
+    done = true;
+  };
 }
 
 /**
@@ -156,6 +242,9 @@ export async function transcodeToHls(
   const dir = await mkdtemp(join(tmpdir(), 'bodhira-hls-'));
   try {
     const { width, height, duration } = await probeSize(src);
+    // Refused before any encoding: too long or too large (retrying can't help).
+    const refused = overVideoLimits({ width, height, duration });
+    if (refused) throw new UnreadableVideo(refused);
     const renditions = chooseRenditions(width, height);
 
     const key = randomBytes(16);
@@ -169,58 +258,65 @@ export async function transcodeToHls(
     );
 
     for (const r of renditions) {
-      await run('ffmpeg', [
-        '-y',
-        '-nostdin',
-        '-hide_banner',
-        '-loglevel',
-        'error',
-        '-i',
-        src,
-        '-map',
-        '0:v:0',
-        '-map',
-        '0:a:0?',
-        '-vf',
-        `scale=${r.width}:${r.height}`,
-        '-c:v',
-        'libx264',
-        '-preset',
-        'veryfast',
-        '-profile:v',
-        'main',
-        '-pix_fmt',
-        'yuv420p',
-        '-b:v',
-        `${r.videoKbps}k`,
-        '-maxrate',
-        `${Math.round(r.videoKbps * 1.07)}k`,
-        '-bufsize',
-        `${r.videoKbps * 2}k`,
-        '-sc_threshold',
-        '0',
-        '-force_key_frames',
-        'expr:gte(t,n_forced*6)',
-        '-c:a',
-        'aac',
-        '-b:a',
-        `${r.audioKbps}k`,
-        '-ac',
-        '2',
-        '-f',
-        'hls',
-        '-hls_time',
-        '6',
-        '-hls_playlist_type',
-        'vod',
-        '-hls_flags',
-        'independent_segments',
-        '-hls_key_info_file',
-        infoFile,
-        '-hls_segment_filename',
-        join(dir, `${r.name}_%05d.ts`),
-        join(dir, `${r.name}.m3u8`),
-      ]);
+      await run(
+        'ffmpeg',
+        [
+          '-y',
+          '-nostdin',
+          '-hide_banner',
+          '-loglevel',
+          'error',
+          '-i',
+          src,
+          '-map',
+          '0:v:0',
+          '-map',
+          '0:a:0?',
+          '-vf',
+          `scale=${r.width}:${r.height}`,
+          '-c:v',
+          'libx264',
+          '-threads',
+          String(ffmpegThreads()),
+          '-preset',
+          'veryfast',
+          '-profile:v',
+          'main',
+          '-pix_fmt',
+          'yuv420p',
+          '-b:v',
+          `${r.videoKbps}k`,
+          '-maxrate',
+          `${Math.round(r.videoKbps * 1.07)}k`,
+          '-bufsize',
+          `${r.videoKbps * 2}k`,
+          '-sc_threshold',
+          '0',
+          '-force_key_frames',
+          'expr:gte(t,n_forced*6)',
+          '-c:a',
+          'aac',
+          '-b:a',
+          `${r.audioKbps}k`,
+          '-ac',
+          '2',
+          '-f',
+          'hls',
+          '-hls_time',
+          '6',
+          '-hls_playlist_type',
+          'vod',
+          '-hls_flags',
+          'independent_segments',
+          '-hls_key_info_file',
+          infoFile,
+          '-hls_segment_filename',
+          join(dir, `${r.name}_%05d.ts`),
+          join(dir, `${r.name}.m3u8`),
+        ],
+        // Unknown length (0): the 30-minute floor.
+        encodeTimeoutMs(duration),
+      );
     }
     await writeFile(join(dir, 'master.m3u8'), masterPlaylist(renditions));
 

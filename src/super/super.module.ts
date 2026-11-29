@@ -15,6 +15,7 @@ import { SchoolAdminsService } from './school-admins.service';
 import { StaffController } from './staff.controller';
 import { SuperController } from './super.controller';
 import { SuperService } from './super.service';
+import { VideoProcessingController } from './video-processing.controller';
 
 @Module({
   imports: [
@@ -34,6 +35,7 @@ import { SuperService } from './super.service';
     SchoolAdminsController,
     SchoolBranchesController,
     StaffController,
+    VideoProcessingController,
   ],
   providers: [SuperService, SchoolAdminsService],
 })

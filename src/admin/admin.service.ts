@@ -10,6 +10,7 @@ import {
   sql,
   isNull,
   lt,
+  ne,
   or,
   type AnyColumn,
   type SQL,
@@ -25,7 +26,15 @@ import {
 import { Role, RoleGroups, roleLabel } from '../common/roles';
 import { resolveIndividualPlan, startTrial } from '../billing/trial';
 import { DB, type Db } from '../db/db';
-import { asc, containsCi, countOf, myAsc, myDesc } from '../db/helpers';
+import {
+  asc,
+  containsCi,
+  countOf,
+  desc,
+  myAsc,
+  myDesc,
+  outer,
+} from '../db/helpers';
 import {
   assignments,
   attendance,
@@ -46,6 +55,7 @@ import { classLabel } from '../teacher/teacher.service';
 import { TokenService } from '../auth/token.service';
 import { RosterService } from '../teacher/roster.service';
 import { signedFileUrl } from '../storage/file-url';
+import { analyticsInsights } from './analytics-insights';
 
 const MONTHS = [
   'Jan',
@@ -194,6 +204,11 @@ export class AdminService {
     private readonly tokens: TokenService,
   ) {}
 
+  /** The school's student ids as a SQL subquery (not in legacy, 2026-11-29: shared with the academics numbers). */
+  schoolStudentIds(admin: users): SQL {
+    return sql`${this.schoolStudents(admin)}`;
+  }
+
   private schoolStudents(admin: users) {
     return this.db
       .select({ id: usersTable.id })
@@ -299,11 +314,51 @@ export class AdminService {
     perPage: number,
     page: number,
     branchId: bigint | null = null,
+    // not in legacy (2026-11-29): status, sign-in activity and sort.
+    filters: {
+      status?: string | null;
+      activity?: string | null;
+      sort?: string | null;
+      /** A class id, or 'none' (in no class). */
+      classId?: string | null;
+      /** 'none': no parent (students) / no child (parents) linked. */
+      link?: string | null;
+      /** not in legacy (2026-11-29): enrolled in a class of this academic year. */
+      academicYear?: string | null;
+    } = {},
   ) {
+    const day = 86_400_000;
+    const activity = {
+      active_7d: gte(usersTable.last_login_at, new Date(Date.now() - 7 * day)),
+      inactive_30d: lt(
+        usersTable.last_login_at,
+        new Date(Date.now() - 30 * day),
+      ),
+      never: isNull(usersTable.last_login_at),
+    }[filters.activity ?? ''];
     const where = and(
       adminUsers(admin),
       role ? eq(usersTable.role, role) : undefined,
       branchId ? eq(usersTable.branch_id, branchId) : undefined,
+      // 'inactive' = any account that can't sign in now (inactive, blocked, on hold).
+      filters.status === 'active'
+        ? eq(usersTable.status, 'active')
+        : filters.status === 'inactive'
+          ? ne(usersTable.status, 'active')
+          : undefined,
+      activity,
+      // Raw table names: in relational queries Drizzle re-targets interpolated columns to the outer table.
+      filters.classId === 'none'
+        ? sql`not exists (select 1 from class_student cs where cs.student_id = ${outer('users', 'id')})`
+        : filters.classId
+          ? sql`exists (select 1 from class_student cs where cs.student_id = ${outer('users', 'id')} and cs.class_id = ${BigInt(filters.classId)})`
+          : undefined,
+      filters.academicYear
+        ? sql`exists (select 1 from class_student cs join classes c on c.id = cs.class_id where cs.student_id = ${outer('users', 'id')} and c.academic_year = ${filters.academicYear})`
+        : undefined,
+      filters.link === 'none'
+        ? sql`not exists (select 1 from parent_student ps where ps.student_id = ${outer('users', 'id')} or ps.parent_id = ${outer('users', 'id')})`
+        : undefined,
       q
         ? or(
             containsCi(usersTable.name, q),
@@ -315,7 +370,12 @@ export class AdminService {
     const [items, total] = await Promise.all([
       this.db.query.users.findMany({
         where,
-        orderBy: [asc(usersTable.name), asc(usersTable.id)],
+        orderBy:
+          filters.sort === 'newest'
+            ? [desc(usersTable.created_at), desc(usersTable.id)]
+            : filters.sort === 'last_active'
+              ? [myDesc(usersTable.last_login_at), asc(usersTable.id)]
+              : [asc(usersTable.name), asc(usersTable.id)],
         offset: (page - 1) * perPage,
         limit: perPage,
         with: { branches: { columns: BRANCH_REF } },
@@ -699,6 +759,7 @@ export class AdminService {
         section: c.section,
         academic_year: c.academic_year,
         class_teacher: c.users?.name ?? null,
+        class_teacher_id: c.class_teacher_id, // not in legacy (2026-11-29): the edit form
         branch_id: c.branch_id, // not in legacy
         branch: c.branches, // not in legacy
       },
@@ -776,6 +837,42 @@ export class AdminService {
           eq(class_student.student_id, studentId),
         ),
       );
+  }
+
+  /**
+   * not in legacy (2026-11-29): change a class's teacher or academic year. Grade and
+   * section stay fixed (they make the class's name and URL).
+   */
+  async updateClass(
+    admin: users,
+    c: { id: bigint; school_id: bigint; branch_id?: bigint | null },
+    data: Record<string, unknown>,
+  ) {
+    guardSameSchool(admin, c);
+    const set: Partial<typeof classesTable.$inferInsert> = {
+      updated_at: new Date(),
+    };
+    if ('class_teacher_id' in data) {
+      const id =
+        data.class_teacher_id == null
+          ? null
+          : BigInt(data.class_teacher_id as string | number);
+      if (id !== null)
+        await this.assertSchoolUser(
+          admin,
+          id,
+          Role.Teacher,
+          'class_teacher_id',
+          'The class teacher must be a teacher of your school.',
+        );
+      set.class_teacher_id = id;
+    }
+    if ('academic_year' in data)
+      set.academic_year = (data.academic_year as string | null) ?? null;
+    await this.db
+      .update(classesTable)
+      .set(set)
+      .where(eq(classesTable.id, c.id));
   }
 
   async linkSubject(
@@ -860,9 +957,34 @@ export class AdminService {
       );
   }
 
-  subjects(admin: users) {
+  /**
+   * The school's own subjects. not in legacy (2026-11-29): with `withCurricula`, also the
+   * platform subjects of the syllabuses the school subscribes to (what classes can link).
+   */
+  subjects(admin: users, withCurricula = false) {
+    const own = eqOrNull(subjectsTable.school_id, admin.school_id);
     return this.db.query.subjects.findMany({
-      where: eqOrNull(subjectsTable.school_id, admin.school_id),
+      where:
+        withCurricula && admin.school_id
+          ? or(
+              own,
+              and(
+                isNull(subjectsTable.school_id),
+                inArray(
+                  subjectsTable.syllabus_id,
+                  this.db
+                    .select({ id: school_syllabus.syllabus_id })
+                    .from(school_syllabus)
+                    .where(eq(school_syllabus.school_id, admin.school_id)),
+                ),
+              ),
+            )
+          : own,
+      with: {
+        syllabi: {
+          columns: { id: true, name: true, board: true, grade: true },
+        },
+      },
       orderBy: [
         myAsc(subjectsTable.grade),
         asc(subjectsTable.sort_order),
@@ -995,6 +1117,12 @@ export class AdminService {
         ),
         avg_quiz_percent: classAvg ? Math.round(classAvg) : 0,
       },
+      // not in legacy (2026-11-29): activity, engagement, subjects, assignments, AI tutor, standings.
+      insights: await analyticsInsights(
+        this.db,
+        studentIds,
+        adminClasses(admin),
+      ),
     };
   }
 }

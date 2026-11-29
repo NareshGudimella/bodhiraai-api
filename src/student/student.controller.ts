@@ -5,19 +5,20 @@ import {
   HttpCode,
   Inject,
   Param,
+  Query,
   Post,
   Res,
   UseGuards,
 } from '@nestjs/common';
 import type { Response } from 'express';
-import { eq } from 'drizzle-orm';
+import { eq, inArray } from 'drizzle-orm';
 import { CurrentUser, Roles } from '../common/decorators/auth.decorators';
 import { ok } from '../common/http/api-response';
 import { eloquentRow, iso8601, routeId } from '../common/http/laravel';
 import { Role } from '../common/roles';
 import { validateBody } from '../common/http/validation';
 import { DB, type Db } from '../db/db';
-import { schools } from '../db/schema';
+import { schools, syllabi as syllabiTable } from '../db/schema';
 import type { users } from '../db/types';
 import { badgeCollection } from './badge-catalog';
 import { AnswerDto, ProgressDto } from './student.dto';
@@ -30,6 +31,7 @@ import {
 import { StudentReportService } from './student-report.service';
 import { StudentService } from './student.service';
 import { SubscribedGuard } from './subscribed.guard';
+import { PlanFeatureGuard } from '../billing/plan-feature.guard';
 import { SubscriptionAccessService } from './subscription-access.service';
 import { schoolOf } from '../common/direct-school';
 
@@ -112,7 +114,7 @@ export class StudentController {
    * the student's PDF progress report, always an attachment.
    */
   @Get('profile/report')
-  @UseGuards(SubscribedGuard) // security: not in legacy API (legacy web gated it)
+  @UseGuards(SubscribedGuard, PlanFeatureGuard('pdf_downloads')) // security: not in legacy API (legacy web gated it); plan gate 2026-11-29
   async profileReport(@CurrentUser() user: users, @Res() res: Response) {
     const { pdf, header } = await this.report.render(user);
     res
@@ -162,8 +164,36 @@ export class StudentController {
 
   @Get('subjects')
   @UseGuards(SubscribedGuard) // security: not in legacy API
-  async subjects(@CurrentUser() user: users) {
-    const rows = await this.service.subjectsWithChapterCounts(user);
+  async subjects(@CurrentUser() user: users, @Query('grades') grades?: string) {
+    // not in legacy (2026-11-29): `?grades=all` lists every grade the student's school and
+    // syllabuses cover (opening one was already allowed), each with its syllabus and year.
+    const all = grades === 'all';
+    const rows = await this.service.subjectsWithChapterCounts(user, all);
+    const syllabusIds = [
+      ...new Set(
+        rows
+          .map((r) => r.subject.syllabus_id)
+          .filter((x): x is bigint => x !== null),
+      ),
+    ];
+    const syllabi =
+      all && syllabusIds.length
+        ? new Map(
+            (
+              await this.db.query.syllabi.findMany({
+                where: inArray(syllabiTable.id, syllabusIds),
+                columns: {
+                  id: true,
+                  name: true,
+                  board: true,
+                  grade: true,
+                  academic_year: true,
+                  term: true,
+                },
+              })
+            ).map((y) => [y.id, y]),
+          )
+        : null;
     const completion = await this.service.lessonCompletion(
       user,
       'subject',
@@ -173,6 +203,15 @@ export class StudentController {
       rows.map((r) => ({
         ...subjectResource(r.subject, r.chaptersCount),
         completion: completion.get(r.subject.id), // not in legacy
+        ...(syllabi && {
+          syllabus: r.subject.syllabus_id
+            ? (syllabi.get(r.subject.syllabus_id) ?? null)
+            : null,
+          own_grade:
+            !user.grade ||
+            r.subject.grade === null ||
+            r.subject.grade === user.grade,
+        }),
       })),
     );
   }
@@ -270,13 +309,13 @@ export class StudentController {
 
   // ── Quizzes ──
 
-  @Get('quizzes')
+  @Get(['quizzes', 'tests'])
   @UseGuards(SubscribedGuard) // security: not in legacy API
   async quizzes(@CurrentUser() user: users) {
     return ok(await this.service.upcomingQuizzes(user, 20));
   }
 
-  @Get('quizzes/:quiz')
+  @Get(['quizzes/:quiz', 'tests/:quiz'])
   @UseGuards(SubscribedGuard) // security: not in legacy API
   async quiz(@CurrentUser() user: users, @Param('quiz') raw: string) {
     return ok(
@@ -284,7 +323,7 @@ export class StudentController {
     );
   }
 
-  @Post('quizzes/:quiz/start')
+  @Post(['quizzes/:quiz/start', 'tests/:quiz/start'])
   @UseGuards(SubscribedGuard) // security: not in legacy API
   @HttpCode(200)
   async start(@CurrentUser() user: users, @Param('quiz') raw: string) {
@@ -304,7 +343,7 @@ export class StudentController {
     );
   }
 
-  @Post('attempts/:attempt/answer')
+  @Post(['attempts/:attempt/answer', 'tests/attempts/:attempt/answer'])
   @UseGuards(SubscribedGuard) // security: not in legacy API
   @HttpCode(200)
   async answer(
@@ -324,7 +363,7 @@ export class StudentController {
     );
   }
 
-  @Post('attempts/:attempt/submit')
+  @Post(['attempts/:attempt/submit', 'tests/attempts/:attempt/submit'])
   @UseGuards(SubscribedGuard) // security: not in legacy API
   @HttpCode(200)
   async submit(@CurrentUser() user: users, @Param('attempt') raw: string) {
@@ -352,7 +391,7 @@ export class StudentController {
   }
 
   /** New: result screen data (legacy web-only route /student/attempts/{id}/result). */
-  @Get('attempts/:attempt')
+  @Get(['attempts/:attempt', 'tests/attempts/:attempt'])
   @UseGuards(SubscribedGuard) // security: not in legacy API
   async attempt(@CurrentUser() user: users, @Param('attempt') raw: string) {
     const a = await this.service.attemptResult(

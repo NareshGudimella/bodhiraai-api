@@ -19,7 +19,7 @@ import { encryptSecret } from '../mail/mail-crypto';
 import { RETENTION_DAYS } from './video-session';
 import { StorageService } from '../storage/storage.service';
 import {
-  assertDiskSpace,
+  reserveDiskSpace,
   transcodeToHls,
   UnreadableVideo,
 } from './hls-transcode';
@@ -275,13 +275,15 @@ export class VideoJobs
   ): Promise<T> {
     const local = await this.storage.localPrivatePath(key);
     const dir = await mkdtemp(join(tmpdir(), 'bodhira-src-'));
+    let release = () => {};
     try {
-      await assertDiskSpace(dir, size, !local);
+      release = await reserveDiskSpace(dir, size, !local);
       if (local) return await fn(local);
       const path = join(dir, 'original');
       await this.storage.downloadPrivate(key, path);
       return await fn(path);
     } finally {
+      release();
       await rm(dir, { recursive: true, force: true });
     }
   }
