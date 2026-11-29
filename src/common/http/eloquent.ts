@@ -7,7 +7,14 @@ import { eloquentRow } from './laravel';
  */
 const MODELS = {
   users: {
-    hidden: ['password', 'remember_token', 'otp', 'otp_expires_at'],
+    // `preferences` (not in legacy): served only by /me/preferences, so user payloads keep legacy's keys.
+    hidden: [
+      'password',
+      'remember_token',
+      'otp',
+      'otp_expires_at',
+      'preferences',
+    ],
     casts: {
       email_verified_at: 'datetime',
       phone_verified_at: 'datetime',

@@ -1984,6 +1984,11 @@ export const users = pgTable(
     gender: citext('gender'),
     grade: citext('grade'),
     locale: citext('locale').notNull().default('en'),
+    // not in legacy (2026-11-29): web display choices (theme, card style); null = never chose.
+    preferences: jsonb('preferences').$type<{
+      theme?: string;
+      cards?: string;
+    }>(),
     status: citext('status').notNull().default('active'),
     otp: citext('otp'),
     otp_expires_at: timestamp('otp_expires_at', { mode: 'date', precision: 0 }),

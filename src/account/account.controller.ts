@@ -6,8 +6,10 @@ import {
 import {
   Body,
   Controller,
+  Get,
   HttpCode,
   Inject,
+  Patch,
   Post,
   UploadedFile,
   UseInterceptors,
@@ -22,14 +24,15 @@ import {
   CurrentUser,
 } from '../common/decorators/auth.decorators';
 import { LIMITS, RateLimit } from '../common/decorators/rate-limit';
-import { ValidationFailed } from '../common/http/api.exception';
+import { ApiException, ValidationFailed } from '../common/http/api.exception';
 import { ok } from '../common/http/api-response';
 import { parseLaravelDate } from '../common/http/laravel';
 import { laravelValidate } from '../common/http/laravel-validator';
 import { DB, type Db } from '../db/db';
-import { users as usersTable } from '../db/schema';
+import { personal_access_tokens, users as usersTable } from '../db/schema';
 import type { users } from '../db/types';
 import { StorageService } from '../storage/storage.service';
+import { IMPERSONATION_DEVICE } from '../super/impersonation.controller';
 import type { IncomingFile } from '../storage/upload-rules';
 import {
   storeOrReject,
@@ -104,6 +107,48 @@ export class AccountController {
         .where(eq(usersTable.id, user.id));
     }
     return ok({ locale }, 'Language updated.');
+  }
+
+  /**
+   * not in legacy (2026-11-29): the web app's display choices (theme, card style), kept on
+   * the account so they follow the user across browsers. `{}` when never chosen (the web
+   * app then shows Classic). Not part of the user payloads (hidden), so those keep legacy's keys.
+   */
+  @Get('preferences')
+  preferences(@CurrentUser() user: users) {
+    return ok(user.preferences ?? {});
+  }
+
+  @Patch('preferences')
+  @RateLimit(30, 'user')
+  async savePreferences(
+    @CurrentUser() user: users,
+    @CurrentTokenId() tokenId: bigint,
+    @Body() body: unknown,
+  ) {
+    const data = (await laravelValidate(this.db, body, {
+      theme: ['required_without:cards', 'string', 'in:classic,light,dark'],
+      cards: ['required_without:theme', 'string', 'in:plain,colorful'],
+    })) as { theme?: string; cards?: string };
+    // Someone viewing as this user (login-as) may look around, but not change their settings.
+    const token = await this.db.query.personal_access_tokens.findFirst({
+      where: eq(personal_access_tokens.id, tokenId),
+      columns: { name: true },
+    });
+    if (token?.name === IMPERSONATION_DEVICE)
+      throw new ApiException(
+        "Display settings can't be changed while viewing as another user.",
+        403,
+      );
+    const current = user.preferences ?? {};
+    const next = { ...current, ...data };
+    if (JSON.stringify(next) !== JSON.stringify(current)) {
+      await this.db
+        .update(usersTable)
+        .set({ preferences: next, updated_at: new Date() })
+        .where(eq(usersTable.id, user.id));
+    }
+    return ok(next, 'Saved.');
   }
 
   @Post('profile')
