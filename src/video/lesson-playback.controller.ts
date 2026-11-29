@@ -100,7 +100,9 @@ export class LessonPlaybackController {
       ? await this.studentMayOpen(user, lesson, subject)
       : user.role === (Role.Teacher as string)
         ? await this.teacherTeaches(user, subject)
-        : user.role === (Role.Admin as string)
+        : // not in legacy: a branch manager watches like its institution admin.
+          user.role === (Role.Admin as string) ||
+            user.role === (Role.BranchManager as string)
           ? await this.adminMayWatch(user, lesson, subject)
           : false;
     if (!allowed) throw new ApiException(CANT_PLAY, 403);

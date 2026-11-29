@@ -18,6 +18,7 @@ import {
   text,
   timestamp,
   uniqueIndex,
+  type PgTableExtraConfigValue,
 } from 'drizzle-orm/pg-core';
 import { citext } from './citext';
 
@@ -419,6 +420,8 @@ export const chapters = pgTable(
     description: text('description'),
     sort_order: bigint('sort_order', { mode: 'number' }).notNull().default(0),
     is_published: boolean('is_published').notNull().default(true),
+    // not in legacy (2026-11-29): publish automatically once publish-readiness passes (src/content/readiness.ts).
+    publish_when_ready: boolean('publish_when_ready').notNull().default(false),
     created_at: timestamp('created_at', { mode: 'date', precision: 0 }),
     updated_at: timestamp('updated_at', { mode: 'date', precision: 0 }),
   },
@@ -501,6 +504,37 @@ export const class_subject = pgTable(
   ],
 );
 
+// not in legacy (2026-11-28, docs/roles-contract.md): a branch of an institution.
+export const branches = pgTable(
+  'branches',
+  {
+    id: bigint('id', { mode: 'bigint' })
+      .primaryKey()
+      .generatedByDefaultAsIdentity(),
+    public_id: text('public_id')
+      .notNull()
+      .default(sql`bodhira_public_id()`),
+    school_id: bigint('school_id', { mode: 'bigint' }).notNull(),
+    name: citext('name').notNull(),
+    code: citext('code'),
+    address: text('address'),
+    city: citext('city'),
+    state: citext('state'),
+    status: citext('status').notNull().default('active'),
+    created_at: timestamp('created_at', { mode: 'date', precision: 0 }),
+    updated_at: timestamp('updated_at', { mode: 'date', precision: 0 }),
+  },
+  (t) => [
+    uniqueIndex('branches_public_id_unique').on(t.public_id),
+    uniqueIndex('branches_school_name_unique').on(t.school_id, t.name),
+    foreignKey({
+      name: 'branches_school_id_foreign',
+      columns: [t.school_id],
+      foreignColumns: [schools.id],
+    }).onDelete('cascade'),
+  ],
+);
+
 export const classes = pgTable(
   'classes',
   {
@@ -509,6 +543,8 @@ export const classes = pgTable(
       .generatedByDefaultAsIdentity(),
     slug: citext('slug').notNull().default(''),
     school_id: bigint('school_id', { mode: 'bigint' }).notNull(),
+    // not in legacy: NULL = the whole institution (docs/roles-contract.md).
+    branch_id: bigint('branch_id', { mode: 'bigint' }),
     grade: citext('grade').notNull(),
     section: citext('section').notNull(),
     class_teacher_id: bigint('class_teacher_id', { mode: 'bigint' }),
@@ -528,8 +564,17 @@ export const classes = pgTable(
       columns: [t.school_id],
       foreignColumns: [schools.id],
     }).onDelete('cascade'),
+    foreignKey({
+      name: 'classes_branch_id_foreign',
+      columns: [t.branch_id],
+      foreignColumns: [branches.id],
+    }).onDelete('set null'),
+    index('classes_branch_id_index').on(t.branch_id),
+    // The migration (0015) creates this NULLS NOT DISTINCT, so classes with no branch stay unique
+    // per school as before branches; drizzle's index builder cannot express it.
     uniqueIndex('classes_unique').on(
       t.school_id,
+      t.branch_id,
       t.grade,
       t.section,
       t.academic_year,
@@ -894,6 +939,8 @@ export const lessons = pgTable(
     sort_order: bigint('sort_order', { mode: 'number' }).notNull().default(0),
     is_free: boolean('is_free').notNull().default(false),
     is_published: boolean('is_published').notNull().default(true),
+    // not in legacy (2026-11-29): publish automatically once publish-readiness passes (src/content/readiness.ts).
+    publish_when_ready: boolean('publish_when_ready').notNull().default(false),
     created_at: timestamp('created_at', { mode: 'date', precision: 0 }),
     updated_at: timestamp('updated_at', { mode: 'date', precision: 0 }),
   },
@@ -1587,14 +1634,25 @@ export const schools = pgTable(
     // not in legacy: the default organization of self sign-up students
     // ("Bodhira Direct", run by the Super Admin). See common/organization.ts.
     is_direct: boolean('is_direct').notNull().default(false),
+    // not in legacy: the staff user who created the institution (drives Sales visibility).
+    created_by: bigint('created_by', { mode: 'bigint' }),
+    // not in legacy: multi-branch when > 1; set by accounts and the Super Admin only.
+    max_branches: integer('max_branches').notNull().default(1),
     created_at: timestamp('created_at', { mode: 'date', precision: 0 }),
     updated_at: timestamp('updated_at', { mode: 'date', precision: 0 }),
     deleted_at: timestamp('deleted_at', { mode: 'date', precision: 0 }),
   },
-  (t) => [
+  // return type annotated: schools.created_by -> users -> schools would otherwise be a type cycle
+  (t): PgTableExtraConfigValue[] => [
     uniqueIndex('schools_slug_unique').on(t.slug),
     uniqueIndex('schools_code_unique').on(t.code),
     index('schools_status_index').on(t.status),
+    foreignKey({
+      name: 'schools_created_by_foreign',
+      columns: [t.created_by],
+      foreignColumns: [users.id],
+    }).onDelete('set null'),
+    index('schools_created_by_index').on(t.created_by),
     // At most one direct organization.
     uniqueIndex('schools_is_direct_unique')
       .on(t.is_direct)
@@ -1779,6 +1837,25 @@ export const subscriptions = pgTable(
   ],
 );
 
+// Not in legacy (2026-11-28): the boards a syllabus belongs to (`syllabi.board` holds the code).
+export const boards = pgTable(
+  'boards',
+  {
+    id: bigint('id', { mode: 'bigint' })
+      .primaryKey()
+      .generatedByDefaultAsIdentity(),
+    code: citext('code').notNull(),
+    name: citext('name').notNull(),
+    type: citext('type').notNull().default('other'),
+    state: citext('state'),
+    sort_order: bigint('sort_order', { mode: 'number' }).notNull().default(0),
+    is_active: boolean('is_active').notNull().default(true),
+    created_at: timestamp('created_at', { mode: 'date', precision: 0 }),
+    updated_at: timestamp('updated_at', { mode: 'date', precision: 0 }),
+  },
+  (t) => [uniqueIndex('boards_code_unique').on(t.code)],
+);
+
 export const syllabi = pgTable(
   'syllabi',
   {
@@ -1792,12 +1869,22 @@ export const syllabi = pgTable(
     description: text('description'),
     sort_order: bigint('sort_order', { mode: 'number' }).notNull().default(0),
     is_active: boolean('is_active').notNull().default(true),
+    // Not in legacy (2026-11-28): optional academic year (YYYY-YY) and term per class syllabus.
+    academic_year: citext('academic_year'),
+    term: citext('term'),
     created_at: timestamp('created_at', { mode: 'date', precision: 0 }),
     updated_at: timestamp('updated_at', { mode: 'date', precision: 0 }),
   },
   (t) => [
     uniqueIndex('syllabi_slug_unique').on(t.slug),
-    uniqueIndex('syllabi_board_grade_unique').on(t.board, t.grade),
+    // The migration (0016) creates this NULLS NOT DISTINCT, so a syllabus with no year or term stays
+    // unique per board and class; drizzle's index builder cannot express it.
+    uniqueIndex('syllabi_board_grade_year_term_unique').on(
+      t.board,
+      t.grade,
+      t.academic_year,
+      t.term,
+    ),
     index('syllabi_board_index').on(t.board),
     index('syllabi_grade_index').on(t.grade),
   ],
@@ -1875,6 +1962,8 @@ export const users = pgTable(
       .notNull()
       .default(sql`bodhira_public_id()`),
     school_id: bigint('school_id', { mode: 'bigint' }),
+    // not in legacy: NULL = the whole institution; a branch_manager always has one.
+    branch_id: bigint('branch_id', { mode: 'bigint' }),
     syllabus_id: bigint('syllabus_id', { mode: 'bigint' }),
     name: citext('name').notNull(),
     email: citext('email'),
@@ -1922,6 +2011,12 @@ export const users = pgTable(
     index('users_role_index').on(t.role),
     index('users_status_index').on(t.status),
     index('users_syllabus_id_index').on(t.syllabus_id),
+    foreignKey({
+      name: 'users_branch_id_foreign',
+      columns: [t.branch_id],
+      foreignColumns: [branches.id],
+    }).onDelete('set null'),
+    index('users_branch_id_index').on(t.branch_id),
     // Not in legacy: sign-up counts on the super admin dashboard.
     index('users_created_at_index').on(t.created_at),
   ],
@@ -2145,6 +2240,16 @@ export const class_subjectRelations = relations(
   }),
 );
 
+export const branchesRelations = relations(branches, ({ one, many }) => ({
+  schools: one(schools, {
+    fields: [branches.school_id],
+    references: [schools.id],
+    relationName: 'branches_schools_school_id',
+  }),
+  users: many(users),
+  classes: many(classes),
+}));
+
 export const classesRelations = relations(classes, ({ one, many }) => ({
   announcements: many(announcements, {
     relationName: 'announcements_classes_class_id',
@@ -2168,6 +2273,10 @@ export const classesRelations = relations(classes, ({ one, many }) => ({
     fields: [classes.school_id],
     references: [schools.id],
     relationName: 'classes_schools_school_id',
+  }),
+  branches: one(branches, {
+    fields: [classes.branch_id],
+    references: [branches.id],
   }),
   live_classes: many(live_classes, {
     relationName: 'live_classes_classes_class_id',
@@ -2516,6 +2625,7 @@ export const schoolsRelations = relations(schools, ({ one, many }) => ({
   announcements: many(announcements, {
     relationName: 'announcements_schools_school_id',
   }),
+  branches: many(branches, { relationName: 'branches_schools_school_id' }),
   audit_logs: many(audit_logs, {
     relationName: 'audit_logs_schools_school_id',
   }),
@@ -2656,6 +2766,10 @@ export const usersRelations = relations(users, ({ one, many }) => ({
     fields: [users.school_id],
     references: [schools.id],
     relationName: 'users_schools_school_id',
+  }),
+  branches: one(branches, {
+    fields: [users.branch_id],
+    references: [branches.id],
   }),
   syllabi: one(syllabi, {
     fields: [users.syllabus_id],

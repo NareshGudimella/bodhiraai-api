@@ -22,6 +22,7 @@ import { ApiException, ValidationFailed } from '../common/http/api.exception';
 import { ok } from '../common/http/api-response';
 import { dirtyFields, toModel } from '../common/http/eloquent';
 import {
+  forbidden,
   modelNotFound,
   requestBoolean,
   requestFilled,
@@ -31,7 +32,7 @@ import {
 import { laravelValidate } from '../common/http/laravel-validator';
 import { cleanInput } from '../common/http/transform-request.middleware';
 import { pageFrom, pageMeta } from '../common/http/paginate';
-import { Role } from '../common/roles';
+import { Role, RoleGroups } from '../common/roles';
 import { DB, type Db } from '../db/db';
 import { myDesc } from '../db/helpers';
 import {
@@ -80,8 +81,22 @@ const phpInt = (v: unknown) => {
  * (Cms\SettingsController), menus (Cms\MenuController) and the media library
  * (Cms\MediaController).
  */
+/**
+ * not in legacy: which settings groups a role may read and write. cms_manager
+ * everything but company and billing (accounts); seo only its own group.
+ */
+export function settingsGroupAllowed(role: string, group: string) {
+  if (role === (Role.SuperAdmin as string)) return true;
+  if (role === (Role.CmsManager as string))
+    return group !== 'company' && group !== 'billing';
+  if (role === (Role.Accounts as string))
+    return group === 'company' || group === 'billing';
+  if (role === (Role.Seo as string)) return group === 'seo';
+  return false;
+}
+
 @Controller('cms')
-@Roles(Role.SuperAdmin, Role.WebAdmin)
+@Roles(...RoleGroups.website)
 export class CmsSiteController {
   constructor(
     @Inject(DB) private readonly db: Db,
@@ -90,8 +105,11 @@ export class CmsSiteController {
     private readonly settings: SettingsService,
   ) {}
 
+  @Roles(...RoleGroups.cmsContent)
   @Get()
-  async dashboard() {
+  async dashboard(@CurrentUser() user: users) {
+    // not in legacy: lead counts and messages are for the Super Admin only (cms_manager and seo never see leads).
+    const leads = user.role === (Role.SuperAdmin as string);
     const db = this.db;
     const [
       pages,
@@ -135,8 +153,20 @@ export class CmsSiteController {
       stats: [
         { label: 'Published pages', value: pages, href: '/cms/pages' },
         { label: 'Blog posts', value: posts, href: '/cms/posts' },
-        { label: 'New messages', value: newMessages, href: '/cms/contacts' },
-        { label: 'Subscribers', value: subscribers, href: '/cms/subscribers' },
+        ...(leads
+          ? [
+              {
+                label: 'New messages',
+                value: newMessages,
+                href: '/cms/contacts',
+              },
+              {
+                label: 'Subscribers',
+                value: subscribers,
+                href: '/cms/subscribers',
+              },
+            ]
+          : []),
       ],
       content: [
         { label: 'Services', value: services, href: '/cms/services' },
@@ -145,13 +175,19 @@ export class CmsSiteController {
           value: testimonials,
           href: '/cms/testimonials',
         },
-        {
-          label: 'Student enquiries',
-          value: enquiries,
-          href: '/super/enquiries',
-        },
+        ...(leads
+          ? [
+              {
+                label: 'Student enquiries',
+                value: enquiries,
+                href: '/super/enquiries',
+              },
+            ]
+          : []),
       ],
-      recent_messages: messages.map((m) => toModel('contact_messages', m)),
+      recent_messages: (leads ? messages : []).map((m) =>
+        toModel('contact_messages', m),
+      ),
       recent_posts: recentPosts.map(({ blog_categories: c, ...post }) =>
         toModel('blog_posts', post, {
           category: c ? toModel('blog_categories', c) : null,
@@ -162,11 +198,23 @@ export class CmsSiteController {
 
   // ---- Settings ------------------------------------------------------
 
+  @Roles(...RoleGroups.settings)
   @Get('settings')
-  async settingsIndex() {
-    return ok({ schema: SETTINGS_SCHEMA, values: await this.settings.all() });
+  async settingsIndex(@CurrentUser() user: users) {
+    const allowed = (g: string) => settingsGroupAllowed(user.role, g);
+    return ok({
+      schema: Object.fromEntries(
+        Object.entries(SETTINGS_SCHEMA).filter(([g]) => allowed(g)),
+      ),
+      values: Object.fromEntries(
+        Object.entries(await this.settings.all()).filter(([k]) =>
+          allowed(k.split('.')[0]),
+        ),
+      ),
+    });
   }
 
+  @Roles(...RoleGroups.settings)
   @Post('settings/:group')
   @RateLimit(10, 'user') // security: not in legacy: counted before the upload is buffered
   @UseInterceptors(AnyFilesInterceptor(uploadOptions(11, 4)))
@@ -179,6 +227,7 @@ export class CmsSiteController {
   ) {
     const schema = SETTINGS_SCHEMA[group];
     if (!schema) throw new ApiException('HTTP error', 404);
+    if (!settingsGroupAllowed(user.role, group)) throw forbidden();
     const input = (cleanInput(raw) ?? {}) as Data;
     // security: not in legacy: every field is capped (cms.schema.ts SETTING_RULES).
     await laravelValidate(
@@ -383,6 +432,7 @@ export class CmsSiteController {
 
   // ---- Media ---------------------------------------------------------
 
+  @Roles(...RoleGroups.cmsContent)
   @Get('media')
   async media(
     @Query('folder') folder: unknown,
@@ -418,6 +468,7 @@ export class CmsSiteController {
     );
   }
 
+  @Roles(...RoleGroups.cmsContent)
   @Post('media')
   @RateLimit(10, 'user') // security: not in legacy: counted before the upload is buffered
   @UseInterceptors(AnyFilesInterceptor(uploadOptions(11, 20)))
@@ -500,6 +551,7 @@ export class CmsSiteController {
     return m;
   }
 
+  @Roles(...RoleGroups.cmsContent)
   @Patch('media/:medium')
   async mediaUpdate(@Param('medium') raw: string, @Body() body: unknown) {
     const m = await this.medium(raw);
@@ -521,6 +573,7 @@ export class CmsSiteController {
     return ok(null, 'Media details saved.');
   }
 
+  @Roles(...RoleGroups.cmsContent)
   @Delete('media/:medium')
   async mediaDestroy(
     @CurrentUser() user: users,
@@ -537,6 +590,7 @@ export class CmsSiteController {
     return ok(null, 'Media deleted.');
   }
 
+  @Roles(...RoleGroups.cmsContent)
   @Post('media-folders')
   async folderStore(@Body() body: unknown) {
     const data = await laravelValidate(this.db, body, {
@@ -559,6 +613,7 @@ export class CmsSiteController {
     return ok(null, 'Folder created.');
   }
 
+  @Roles(...RoleGroups.cmsContent)
   @Delete('media-folders/:folder')
   async folderDestroy(@Param('folder') raw: string) {
     const id = routeId(raw, 'Cms\\MediaFolder');

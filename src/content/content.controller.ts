@@ -17,7 +17,7 @@ import {
 } from '@nestjs/common';
 import { RateLimit } from '../common/decorators/rate-limit';
 import { FileFieldsInterceptor } from '@nestjs/platform-express';
-import { and, eq, isNull } from 'drizzle-orm';
+import { and, eq, inArray, isNull, sql } from 'drizzle-orm';
 import type { Request } from 'express';
 import { Readable } from 'node:stream';
 import {
@@ -30,7 +30,7 @@ import { ApiException, ValidationFailed } from '../common/http/api.exception';
 import { toModel } from '../common/http/eloquent';
 import { modelNotFound, routeId } from '../common/http/laravel';
 import { laravelValidate } from '../common/http/laravel-validator';
-import { Role } from '../common/roles';
+import { Role, RoleGroups } from '../common/roles';
 import { DB, type Db } from '../db/db';
 import { asc, countOf, myDesc } from '../db/helpers';
 import {
@@ -69,10 +69,20 @@ import {
 import { lessonPlayback } from '../video/lesson-playback';
 import { VideoJobs } from '../video/video-jobs.service';
 import { ContentService } from './content.service';
+import { chapterMissing, lessonMissing, quizMissing } from './readiness';
+
+/** not in legacy (2026-11-29): the save message when publishing had to wait. */
+export const draftMessage = (what: string, missing: string[]) =>
+  `${what} saved as a draft. It will be published automatically once ready: ${missing.join('; ')}.`;
 
 /** security: not in legacy: lessons as returned here, with private files signed and `playback`. */
 const lessonModel = (l: lessons, relations: Record<string, unknown> = {}) =>
-  toModel('lessons', l, { playback: lessonPlayback(l), ...relations });
+  toModel('lessons', l, {
+    playback: lessonPlayback(l),
+    // not in legacy (2026-11-29): what still blocks publishing (empty: ready).
+    readiness: lessonMissing(l),
+    ...relations,
+  });
 
 /**
  * Where an uploaded lesson file ended up: a stored value, or (not in legacy) a
@@ -127,7 +137,7 @@ const QUIZ_RULES = {
  * ported from Web\ContentController (legacy had these as web routes only).
  */
 @Controller('content')
-@Roles(Role.SuperAdmin)
+@Roles(...RoleGroups.content)
 export class ContentController {
   constructor(
     private readonly content: ContentService,
@@ -213,7 +223,38 @@ export class ContentController {
       is_published: ['nullable', 'boolean'],
     });
     const c = await this.content.createChapter(subject, data);
-    return ok({ id: c.id, url_slug: c.url_slug }, 'Chapter created.');
+    return ok(
+      { id: c.id, url_slug: c.url_slug, publish_blocked: c.missing },
+      c.publish_when_ready
+        ? 'Chapter created as a draft. It will be published once it has a description and a published lesson.'
+        : 'Chapter created.',
+    );
+  }
+
+  /** not in legacy (2026-11-29): edit a chapter, publish or unpublish it (422 `is_published` when incomplete). */
+  @Patch('chapters/:chapter')
+  async chapterUpdate(
+    @CurrentUser() user: users,
+    @Param('chapter') raw: string,
+    @Body() body: unknown,
+  ) {
+    const { subjects: subject, ...chapter } = await this.chapter(raw);
+    this.content.guardSubject(user, subject);
+    const data = await laravelValidate(this.db, body, {
+      title: ['nullable', 'string', 'max:160'],
+      description: ['nullable', 'string', `max:${DESCRIPTION_MAX}`],
+      sort_order: ['nullable', 'integer', 'min:0', 'max:999'],
+      is_published: ['nullable', 'boolean'],
+    });
+    const c = await this.content.updateChapter(chapter, data);
+    return ok(
+      { id: c.id, url_slug: c.url_slug, is_published: c.is_published },
+      'is_published' in data
+        ? c.is_published
+          ? 'Chapter published.'
+          : 'Chapter unpublished.'
+        : 'Chapter updated.',
+    );
   }
 
   @Delete('chapters/:chapter')
@@ -256,8 +297,111 @@ export class ContentController {
       chapter: toModel('chapters', chapter, {
         subject: toModel('subjects', subject),
         lessons: lessons.map((l) => lessonModel(l)),
+        // not in legacy (2026-11-29): what still blocks publishing the chapter.
+        readiness: chapterMissing(chapter, lessons),
       }),
+      insights: await this.chapterInsights(chapter.id, chapter.subject_id),
     });
+  }
+
+  /**
+   * not in legacy (2026-11-29): the chapter page’s figures. Learners per lesson
+   * (lesson_progress), the chapter’s quizzes, and the chapters either side.
+   */
+  private async chapterInsights(chapterId: bigint, subjectId: bigint) {
+    const rows = async <T>(q: ReturnType<typeof sql>) =>
+      (await this.db.execute(q)).rows as T[];
+    const [progress, learners, quizzes, siblings] = await Promise.all([
+      rows<{
+        lesson_id: string;
+        learners: string;
+        completed: string;
+        avg_percent: string | null;
+        views: string;
+      }>(sql`
+        select lp.lesson_id::text, count(*)::text as learners,
+               count(*) filter (where lp.status = 'completed')::text as completed,
+               round(avg(lp.progress_percent))::text as avg_percent,
+               coalesce(sum(lp.view_count), 0)::text as views
+          from lesson_progress as lp join lessons as l on l.id = lp.lesson_id
+         where l.chapter_id = ${chapterId}
+         group by lp.lesson_id`),
+      rows<{ started: string; finished: string; last_at: string | null }>(sql`
+        with p as (
+          select lp.student_id, count(*) filter (where lp.status = 'completed') as done, max(lp.last_viewed_at) as seen
+            from lesson_progress as lp join lessons as l on l.id = lp.lesson_id
+           where l.chapter_id = ${chapterId} group by lp.student_id)
+        select count(*)::text as started,
+               count(*) filter (where done >= (select count(*) from lessons as x where x.chapter_id = ${chapterId} and x.is_published))::text as finished,
+               to_char(max(seen) at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') as last_at
+          from p`),
+      rows<{
+        id: string;
+        slug: string | null;
+        title: string;
+        is_published: boolean;
+        questions: string;
+        attempts: string;
+      }>(sql`
+        select q.id::text, q.slug, q.title, q.is_published,
+               (select count(*) from questions as qq where qq.quiz_id = q.id)::text as questions,
+               (select count(*) from quiz_attempts as qa where qa.quiz_id = q.id and qa.submitted_at is not null)::text as attempts
+          from quizzes as q where q.chapter_id = ${chapterId} order by q.id`),
+      rows<{
+        id: string;
+        url_slug: string | null;
+        title: string;
+        sort_order: number;
+        lessons: string;
+        is_published: boolean;
+      }>(sql`
+        select c.id::text, c.url_slug, c.title, c.sort_order, c.is_published,
+               (select count(*) from lessons as l where l.chapter_id = c.id)::text as lessons
+          from chapters as c where c.subject_id = ${subjectId} order by c.sort_order, c.id`),
+    ]);
+    const at = siblings.findIndex((c) => c.id === String(chapterId));
+    const side = (c: (typeof siblings)[number] | undefined) =>
+      c
+        ? {
+            id: Number(c.id),
+            url_slug: c.url_slug,
+            title: c.title,
+            sort_order: c.sort_order,
+            lessons: Number(c.lessons),
+            is_published: c.is_published,
+          }
+        : null;
+    return {
+      lessons: Object.fromEntries(
+        progress.map((p) => [
+          p.lesson_id,
+          {
+            learners: Number(p.learners),
+            completed: Number(p.completed),
+            avg_percent: p.avg_percent === null ? null : Number(p.avg_percent),
+            views: Number(p.views),
+          },
+        ]),
+      ),
+      learners: {
+        started: Number(learners[0]?.started ?? 0),
+        finished: Number(learners[0]?.finished ?? 0),
+        last_activity_at: learners[0]?.last_at ?? null,
+      },
+      quizzes: quizzes.map((q) => ({
+        id: Number(q.id),
+        slug: q.slug,
+        title: q.title,
+        is_published: q.is_published,
+        questions: Number(q.questions),
+        attempts: Number(q.attempts),
+      })),
+      chapters: {
+        total: siblings.length,
+        prev: side(siblings[at - 1]),
+        next: side(siblings[at + 1]),
+      },
+    };
   }
 
   /**
@@ -415,7 +559,16 @@ export class ContentController {
     const l = await this.content.createLesson(chapter, data);
     if (l.video_upload_key)
       await this.videoJobs.startTranscode(l.id, l.video_upload_key);
-    return ok({ id: l.id, url_slug: l.url_slug }, 'Lesson added.');
+    return ok(
+      {
+        id: l.id,
+        url_slug: l.url_slug,
+        publish_blocked: l.publish_when_ready ? l.missing : [],
+      },
+      l.publish_when_ready
+        ? draftMessage('Lesson', l.missing)
+        : 'Lesson added.',
+    );
   }
 
   /**
@@ -570,6 +723,9 @@ export class ContentController {
         content_url: null,
         video_status: 'processing',
         video_upload_key: key,
+        // not in legacy (2026-11-29): not publishable while processing; republished when ready.
+        is_published: false,
+        publish_when_ready: lesson.is_published || lesson.publish_when_ready,
         updated_at: new Date(),
       })
       .where(
@@ -686,8 +842,11 @@ export class ContentController {
         chapter_id: lesson.chapter_id,
         chapter_slug: chapter?.url_slug ?? null, // not in legacy: url_slug
         url_slug: lesson.url_slug, // not in legacy
+        publish_blocked: saved.publish_when_ready ? saved.missing : [], // not in legacy
       },
-      'Lesson updated.',
+      saved.publish_when_ready
+        ? draftMessage('Lesson', saved.missing)
+        : 'Lesson updated.',
     );
   }
 
@@ -709,28 +868,123 @@ export class ContentController {
   }
 
   @Get('quizzes')
-  async quizBuilder(@CurrentUser() user: users) {
+  async quizBuilder(
+    @CurrentUser() user: users,
+    @Query('scope') scope?: unknown,
+  ) {
+    // Not in legacy (2026-11-29): `?scope=all` lists every quiz (teachers' too) for the roles that may open any quiz
+    // (guardQuiz: super admin, content manager); everyone else keeps their own.
+    const all =
+      scope === 'all' &&
+      ((user.role as Role) === Role.SuperAdmin ||
+        (user.role as Role) === Role.ContentManager);
+    const me = sql`${sql.identifier('quizzes')}.${sql.identifier('id')}`;
     const [subjects, quizzes] = await Promise.all([
       this.content.quizSubjects(user),
       this.db.query.quizzes.findMany({
-        where: eq(quizzesTable.created_by, user.id),
+        where: all ? undefined : eq(quizzesTable.created_by, user.id),
         orderBy: [myDesc(quizzesTable.created_at), asc(quizzesTable.id)],
         with: { subjects: true, chapters: true },
         extras: (t) => ({
           questions_count: countOf(questionsTable, 'quiz_id', t.id).as(
             'questions_count',
           ),
+          // not in legacy (2026-11-29): results and authorship for the list
+          attempts_count:
+            sql<number>`(select count(*) from quiz_attempts as qa where qa.quiz_id = ${me} and qa.submitted_at is not null)`
+              .mapWith(Number)
+              .as('attempts_count'),
+          students_count:
+            sql<number>`(select count(distinct qa.student_id) from quiz_attempts as qa where qa.quiz_id = ${me} and qa.submitted_at is not null)`
+              .mapWith(Number)
+              .as('students_count'),
+          avg_percent: sql<
+            number | null
+          >`(select round(avg(qa.score * 100.0 / nullif(qa.total_marks, 0))) from quiz_attempts as qa where qa.quiz_id = ${me} and qa.submitted_at is not null)`
+            .mapWith((v) => (v === null ? null : Number(v)))
+            .as('avg_percent'),
+          pass_percent: sql<
+            number | null
+          >`(select round(100.0 * count(*) filter (where qa.score >= ${sql.identifier('quizzes')}.${sql.identifier('pass_marks')}) / nullif(count(*), 0)) from quiz_attempts as qa where qa.quiz_id = ${me} and qa.submitted_at is not null)`
+            .mapWith((v) => (v === null ? null : Number(v)))
+            .as('pass_percent'),
+          last_attempt_at: sql<
+            string | null
+          >`(select to_char(max(qa.submitted_at), 'YYYY-MM-DD"T"HH24:MI:SS"+00:00"') from quiz_attempts as qa where qa.quiz_id = ${me})`.as(
+            'last_attempt_at',
+          ),
+          author_name: sql<
+            string | null
+          >`(select u.name from users as u where u.id = ${sql.identifier('quizzes')}.${sql.identifier('created_by')})`.as(
+            'author_name',
+          ),
+          author_role: sql<
+            string | null
+          >`(select u.role from users as u where u.id = ${sql.identifier('quizzes')}.${sql.identifier('created_by')})`.as(
+            'author_role',
+          ),
+          school_name: sql<
+            string | null
+          >`(select sc.name from schools as sc where sc.id = ${sql.identifier('quizzes')}.${sql.identifier('school_id')})`.as(
+            'school_name',
+          ),
         }),
       }),
     ]);
+    // not in legacy (2026-11-29): what still blocks publishing each quiz (one query for all questions).
+    const qs = quizzes.length
+      ? await this.db.query.questions.findMany({
+          where: inArray(
+            questionsTable.quiz_id,
+            quizzes.map((q) => q.id),
+          ),
+          orderBy: [asc(questionsTable.sort_order), asc(questionsTable.id)],
+        })
+      : [];
+    const readiness = (q: (typeof quizzes)[number]) =>
+      quizMissing(
+        q,
+        qs.filter((x) => x.quiz_id === q.id),
+        q.chapters?.subject_id ?? null,
+      );
     return ok({
       subjects: subjects.map((s) => toModel('subjects', s)),
       quizzes: quizzes.map(
-        ({ subjects: s, chapters: c, questions_count, ...q }) =>
+        ({
+          subjects: s,
+          chapters: c,
+          questions_count,
+          attempts_count,
+          students_count,
+          avg_percent,
+          pass_percent,
+          last_attempt_at,
+          author_name,
+          author_role,
+          school_name,
+          ...q
+        }) =>
           toModel('quizzes', q, {
             questions_count,
+            readiness: readiness({
+              ...q,
+              chapters: c,
+            } as (typeof quizzes)[number]),
             subject: s ? toModel('subjects', s) : null,
             chapter: c ? toModel('chapters', c) : null,
+            attempts_count,
+            students_count,
+            avg_percent,
+            pass_percent,
+            last_attempt_at,
+            author: author_name
+              ? {
+                  name: author_name,
+                  role: author_role,
+                  mine: q.created_by === user.id,
+                }
+              : null,
+            school: school_name,
           }),
       ),
     });
@@ -766,6 +1020,7 @@ export class ContentController {
     return ok({
       quiz: toModel('quizzes', quiz, {
         questions: questions.map((q) => toModel('questions', q)),
+        readiness: await this.content.quizMissingFor(quiz), // not in legacy (2026-11-29)
       }),
       subjects: subjects.map((s) => toModel('subjects', s)),
       chapters: chapters.map((c) => toModel('chapters', c)),

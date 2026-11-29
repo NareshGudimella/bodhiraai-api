@@ -4,6 +4,7 @@ import { CmsLeadsController } from './cms-leads.controller';
 import { CmsPagesController } from './cms-pages.controller';
 import { CmsPostsController } from './cms-posts.controller';
 import { RESOURCE_CONTROLLERS } from './cms-resource.controller';
+import { CmsSeoController } from './cms-seo.controller';
 import { CmsSiteController } from './cms-site.controller';
 import { LeadsController } from './leads.controller';
 import { SettingsService } from './settings.service';
@@ -17,6 +18,7 @@ import { SiteImagesService } from './site-images.service';
     CmsPagesController,
     CmsPostsController,
     CmsLeadsController,
+    CmsSeoController,
     ...RESOURCE_CONTROLLERS,
     LeadsController,
     SiteController,

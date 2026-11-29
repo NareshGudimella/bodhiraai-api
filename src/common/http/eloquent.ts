@@ -29,7 +29,7 @@ const MODELS = {
   },
   classes: {},
   subjects: { casts: { is_active: 'bool' } },
-  chapters: { casts: { is_published: 'bool' } },
+  chapters: { casts: { is_published: 'bool', publish_when_ready: 'bool' } },
   quizzes: {
     casts: {
       shuffle_questions: 'bool',
@@ -61,6 +61,7 @@ const MODELS = {
     casts: {
       is_free: 'bool',
       is_published: 'bool',
+      publish_when_ready: 'bool', // not in legacy (2026-11-29)
       thumbnail: 'file',
       content_url: 'file',
     },

@@ -1,5 +1,7 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { statfs } from 'node:fs/promises';
+import os from 'node:os';
+import { randomBytes } from 'node:crypto';
 import {
   and,
   count,
@@ -11,6 +13,7 @@ import {
   isNull,
   or,
   sql,
+  type SQL,
 } from 'drizzle-orm';
 import { dirtyFields, toModel } from '../common/http/eloquent';
 import {
@@ -22,6 +25,7 @@ import {
   routeId,
 } from '../common/http/laravel';
 import { Role } from '../common/roles';
+import { INDIVIDUAL_PLANS, USER_MORPH } from '../billing/billing.constants';
 import { DB, type Db } from '../db/db';
 import { assertNotDirect } from '../common/direct-school';
 import { asc, containsCi, countOf, myDesc, mySum } from '../db/helpers';
@@ -29,6 +33,8 @@ import {
   ai_chat_messages,
   ai_chat_sessions,
   attendance,
+  branches as branchesTable,
+  cache as cacheTable,
   classes,
   lesson_progress,
   quiz_attempts,
@@ -37,13 +43,18 @@ import {
   subjects,
   users as usersTable,
 } from '../db/schema';
-import type { schools } from '../db/types';
+import type { schools, users } from '../db/types';
 import { strRandom, strSlug } from '../storage/laravel-str';
 import { StorageService } from '../storage/storage.service';
 import type { IncomingFile } from '../storage/upload-rules';
 import { themeFromImage } from './color-extractor';
 import { dayAgo, monthDay, onDay } from '../admin/admin.service';
+import { dashboardInsights } from './dashboard-insights';
 import { IntegrationSettingsService } from '../integrations/integration-settings.service';
+import { PROVIDER_NAMES } from '../integrations/integrations';
+import { JobsService } from '../jobs/jobs.service';
+import { MailSettingsService } from '../mail/mail-settings.service';
+import { redisThrottlerStorage } from '../common/http/redis-throttler-storage';
 
 /** SuperAdminService::PLAN_PRICING: monthly per-school revenue assumption (₹). */
 export const PLAN_PRICING: Record<string, number> = {
@@ -85,6 +96,32 @@ const dateCmp = (
   d: Date,
 ) => sql`${col} ${sql.raw(op)} ${d.toISOString()}::timestamp`;
 
+/** not in legacy: Sales sees only the institutions it created (`created_by`); everyone else all. */
+export const ownSchools = (actor?: users) =>
+  actor?.role === (Role.Sales as string)
+    ? eq(schoolsTable.created_by, actor.id)
+    : undefined;
+
+/**
+ * not in legacy: what Sales may not set or see (plan, expiry, seat caps, AI limit,
+ * max_branches). Dropped from its requests (silently ignored) and from its responses.
+ */
+export const PLATFORM_ONLY_FIELDS = [
+  'plan',
+  'plan_expires_at',
+  'max_teachers',
+  'max_students',
+  'ai_daily_token_limit',
+  'max_branches',
+];
+export function withoutPlatformFields<T>(actor: users, obj: T): T {
+  if (actor.role !== (Role.Sales as string) || !obj || typeof obj !== 'object')
+    return obj;
+  const copy = { ...(obj as Record<string, unknown>) };
+  for (const k of PLATFORM_ONLY_FIELDS) delete copy[k];
+  return copy as T;
+}
+
 /** Port of App\Services\SuperAdminService. */
 @Injectable()
 export class SuperService {
@@ -92,6 +129,8 @@ export class SuperService {
     @Inject(DB) private readonly db: Db,
     private readonly storage: StorageService,
     private readonly integrations: IntegrationSettingsService,
+    private readonly jobs: JobsService,
+    private readonly mail: MailSettingsService,
   ) {}
 
   async dashboard() {
@@ -104,21 +143,16 @@ export class SuperService {
     const mrr = active.reduce((n, s) => n + (PLAN_PRICING[s.plan] ?? 0), 0);
     const since = (days: number) => new Date(Date.now() - days * 86_400_000);
 
-    const growth = [];
-    for (let i = 6; i >= 0; i--) {
-      const date = dayAgo(i);
-      growth.push({
-        date: monthDay(date),
-        users: await this.db.$count(
-          usersTable,
-          onDay(usersTable.created_at, date),
-        ),
-        attempts: await this.db.$count(
-          quiz_attempts,
-          onDay(quiz_attempts.submitted_at, date),
-        ),
-      });
-    }
+    const insights = await dashboardInsights(
+      this.db,
+      async () => (await this.integrations.get('ai')).daily_token_limit || 5000,
+    );
+    // The 7-day series, derived from the 30-day one (same shape as before).
+    const growth = insights.trends.series_30d.slice(-7).map((d) => ({
+      date: monthDay(new Date(`${d.date}T00:00:00Z`)),
+      users: d.users,
+      attempts: d.attempts,
+    }));
 
     const top = await this.db.query.schools.findMany({
       where: BILLED_SCHOOL,
@@ -163,6 +197,7 @@ export class SuperService {
         ),
       },
       growth,
+      ...insights, // not in legacy: trends, breakdowns, revenue, engagement, attention, recent
       top_schools: top.map((s) => ({
         id: s.id,
         slug: s.slug, // not in legacy
@@ -182,9 +217,11 @@ export class SuperService {
     plan: string | null,
     perPage: number,
     page: number,
+    actor?: users,
   ) {
     const where = and(
       LIVE_SCHOOL,
+      ownSchools(actor),
       q
         ? or(
             containsCi(schoolsTable.name, q),
@@ -201,12 +238,60 @@ export class SuperService {
         orderBy: [asc(schoolsTable.name), asc(schoolsTable.id)],
         offset: (page - 1) * perPage,
         limit: perPage,
-        extras: (t) => ({
-          users_count: countOf(usersTable, 'school_id', t.id).as('users_count'),
-          classes_count: countOf(classes, 'school_id', t.id).as(
-            'classes_count',
-          ),
-        }),
+        extras: (t) => {
+          const role = (r: string) => (c: (col: string) => SQL) =>
+            sql`${c('role')} = ${r}`;
+          const id = sql`${sql.identifier('schools')}.${sql.identifier('id')}`;
+          return {
+            users_count: countOf(usersTable, 'school_id', t.id).as(
+              'users_count',
+            ),
+            classes_count: countOf(classes, 'school_id', t.id).as(
+              'classes_count',
+            ),
+            // Not in legacy (2026-11-29): the detailed institutions list.
+            students_count: countOf(
+              usersTable,
+              'school_id',
+              t.id,
+              role('student'),
+            ).as('students_count'),
+            teachers_count: countOf(
+              usersTable,
+              'school_id',
+              t.id,
+              role('teacher'),
+            ).as('teachers_count'),
+            parents_count: countOf(
+              usersTable,
+              'school_id',
+              t.id,
+              role('parent'),
+            ).as('parents_count'),
+            admins_count: countOf(
+              usersTable,
+              'school_id',
+              t.id,
+              role('admin'),
+            ).as('admins_count'),
+            branches_count: countOf(branchesTable, 'school_id', t.id).as(
+              'branches_count',
+            ),
+            syllabi_count: countOf(school_syllabus, 'school_id', t.id).as(
+              'syllabi_count',
+            ),
+            last_active_at: sql<
+              string | null
+            >`(select max(u.last_login_at) from users as u where u.school_id = ${id})`.as(
+              'last_active_at',
+            ),
+            created_by_name: sql<
+              string | null
+            >`(select u.name from users as u where u.id = ${sql.identifier('schools')}.${sql.identifier('created_by')})`.as(
+              'created_by_name',
+            ),
+          };
+        },
       }),
       this.db.$count(schoolsTable, where),
     ]);
@@ -214,10 +299,11 @@ export class SuperService {
   }
 
   /** Route-model binding for School (soft-deleted schools 404). */
-  async findSchool(raw: string) {
+  async findSchool(raw: string, actor?: users) {
     const id = routeId(raw, 'School');
     const s = await this.db.query.schools.findFirst({
-      where: and(eq(schoolsTable.id, id), LIVE_SCHOOL),
+      // not in legacy: Sales sees only the institutions it created; any other 404s (not 403).
+      where: and(eq(schoolsTable.id, id), LIVE_SCHOOL, ownSchools(actor)),
       orderBy: [asc(schoolsTable.id)],
     });
     if (!s) throw modelNotFound('School', id);
@@ -304,7 +390,7 @@ export class SuperService {
     };
   }
 
-  async createSchool(data: Record<string, unknown>) {
+  async createSchool(data: Record<string, unknown>, actor?: users) {
     const s = (k: string) => (typeof data[k] === 'string' ? data[k] : null);
     const now = new Date();
     const [row] = await this.db
@@ -323,6 +409,8 @@ export class SuperService {
         // Only the web form sends these (the API validates them away).
         max_teachers: int(data.max_teachers ?? 10),
         max_students: int(data.max_students ?? 500),
+        max_branches: int(data.max_branches ?? 1) || 1,
+        created_by: actor?.id ?? null, // not in legacy: drives Sales visibility
         ai_daily_token_limit: int(
           data.ai_daily_token_limit ??
             ((await this.integrations.get('ai')).daily_token_limit || 5000),
@@ -412,6 +500,11 @@ export class SuperService {
         if (k in data && data[k] !== null && int(data[k]) !== school[k])
           assertNotDirect(school, 'have seat caps');
       }
+      if (
+        'max_branches' in data &&
+        int(data.max_branches) !== school.max_branches
+      )
+        assertNotDirect(school, 'have branches');
     }
     const fields: Record<string, unknown> = {};
     for (const k of [
@@ -435,7 +528,9 @@ export class SuperService {
       'max_teachers',
       'max_students',
       'ai_daily_token_limit',
+      'max_branches',
     ] as const) {
+      if (k === 'max_branches' && data[k] === null) continue; // NOT NULL
       if (k in data) fields[k] = data[k] === null ? null : int(data[k]);
     }
     const dirty = dirtyFields(school, fields);
@@ -484,7 +579,103 @@ export class SuperService {
         orderBy: [myDesc(usersTable.created_at), asc(usersTable.id)],
         offset: (page - 1) * perPage,
         limit: perPage,
-        with: { schools: { columns: { name: true, deleted_at: true } } },
+        with: {
+          schools: { columns: { name: true, slug: true, deleted_at: true } },
+        },
+        // Not in legacy (2026-11-29): per-row detail for the role pages. Small correlated sub-queries on one page
+        // of users (25 by default); each is 0/null where it doesn't apply to the role.
+        extras: () => {
+          const me = sql`${sql.identifier('users')}.${sql.identifier('id')}`;
+          return {
+            branch_name: sql<
+              string | null
+            >`(select b.name from branches as b where b.id = ${sql.identifier('users')}.${sql.identifier('branch_id')})`.as(
+              'branch_name',
+            ),
+            class_names: sql<
+              string | null
+            >`(select string_agg(c.grade || '-' || c.section, ', ' order by c.grade, c.section) from class_student as cs join classes as c on c.id = cs.class_id where cs.student_id = ${me})`.as(
+              'class_names',
+            ),
+            parents_count:
+              sql<number>`(select count(*) from parent_student as ps where ps.student_id = ${me})`
+                .mapWith(Number)
+                .as('parents_count'),
+            children_count:
+              sql<number>`(select count(*) from parent_student as ps where ps.parent_id = ${me})`
+                .mapWith(Number)
+                .as('children_count'),
+            classes_led:
+              sql<number>`(select count(*) from classes as c where c.class_teacher_id = ${me})`
+                .mapWith(Number)
+                .as('classes_led'),
+            lessons_completed:
+              sql<number>`(select count(*) from lesson_progress as lp where lp.student_id = ${me} and lp.status = 'completed')`
+                .mapWith(Number)
+                .as('lessons_completed'),
+            quiz_attempts:
+              sql<number>`(select count(*) from quiz_attempts as qa where qa.student_id = ${me} and qa.submitted_at is not null)`
+                .mapWith(Number)
+                .as('quiz_attempts'),
+            quiz_avg: sql<
+              number | null
+            >`(select round(avg(qa.score * 100.0 / nullif(qa.total_marks, 0))) from quiz_attempts as qa where qa.student_id = ${me} and qa.submitted_at is not null)`
+              .mapWith((v) => (v === null ? null : Number(v)))
+              .as('quiz_avg'),
+            subscription: sql<
+              string | null
+            >`(select s.plan || ':' || s.status from subscriptions as s where s.subscribable_type = ${USER_MORPH} and s.subscribable_id = ${me} order by s.id desc limit 1)`.as(
+              'subscription',
+            ),
+            // Teaching detail: only computed when listing teachers (NULL otherwise).
+            teaching: (role === 'teacher'
+              ? sql<string | null>`(select json_build_object(
+                  'subjects', (select string_agg(distinct sb.name, ', ') from class_subject as x join subjects as sb on sb.id = x.subject_id where x.teacher_id = ${me}),
+                  'classes', (select count(*) from (select x.class_id from class_subject as x where x.teacher_id = ${me} union select c.id from classes as c where c.class_teacher_id = ${me}) as t),
+                  'students', (select count(distinct cs.student_id) from class_student as cs where cs.class_id in (select x.class_id from class_subject as x where x.teacher_id = ${me} union select c.id from classes as c where c.class_teacher_id = ${me})),
+                  'assignments', (select count(*) from assignments as a where a.teacher_id = ${me}),
+                  'to_grade', (select count(*) from assignment_submissions as su join assignments as a on a.id = su.assignment_id where a.teacher_id = ${me} and su.submitted_at is not null and su.graded_at is null),
+                  'quizzes', (select count(*) from quizzes as q where q.created_by = ${me}),
+                  'quizzes_published', (select count(*) from quizzes as q where q.created_by = ${me} and q.is_published),
+                  'live_upcoming', (select count(*) from live_classes as l where l.host_id = ${me} and l.scheduled_at > now() and l.status <> 'cancelled'),
+                  'live_held', (select count(*) from live_classes as l where l.host_id = ${me} and l.scheduled_at <= now() and l.status <> 'cancelled')
+                )::text)`
+              : sql<string | null>`null`
+            ).as('teaching'),
+            // Family detail: only computed when listing parents (NULL otherwise).
+            family: (role === 'parent'
+              ? sql<string | null>`(select json_build_object(
+                  'children', coalesce((select json_agg(json_build_object(
+                      'name', k.name,
+                      'relation', ps.relation,
+                      'grade', k.grade,
+                      'school', ks.name,
+                      'classes', (select string_agg(c.grade || '-' || c.section, ', ') from class_student as cs join classes as c on c.id = cs.class_id where cs.student_id = k.id),
+                      'last_login_at', k.last_login_at,
+                      'lessons', (select count(*) from lesson_progress as lp where lp.student_id = k.id and lp.status = 'completed'),
+                      'quiz_avg', (select round(avg(qa.score * 100.0 / nullif(qa.total_marks, 0))) from quiz_attempts as qa where qa.student_id = k.id and qa.submitted_at is not null)
+                    ) order by k.name)
+                    from parent_student as ps join users as k on k.id = ps.student_id left join schools as ks on ks.id = k.school_id
+                    where ps.parent_id = ${me}), '[]'::json),
+                  'conversations', (select count(*) from conversations as cv where cv.user_one_id = ${me} or cv.user_two_id = ${me}),
+                  'messages_sent', (select count(*) from messages as m where m.sender_id = ${me}),
+                  'last_message_at', (select max(m.created_at) from messages as m where m.sender_id = ${me})
+                )::text)`
+              : sql<string | null>`null`
+            ).as('family'),
+            // not in legacy: platform access detail, only when listing super admins (NULL otherwise).
+            access: (role === 'super_admin'
+              ? sql<string | null>`(select json_build_object(
+                  'sessions', (select count(*) from personal_access_tokens as t where t.tokenable_type = ${USER_MORPH} and t.tokenable_id = ${me} and (t.expires_at is null or t.expires_at > now())),
+                  'actions_30d', (select count(*) from audit_logs as al where al.user_id = ${me} and al.created_at > now() - interval '30 days'),
+                  'impersonations_30d', (select count(*) from audit_logs as al where al.user_id = ${me} and al.action = 'user.impersonate' and al.created_at > now() - interval '30 days'),
+                  'last_action', (select al.action from audit_logs as al where al.user_id = ${me} order by al.id desc limit 1),
+                  'last_action_at', (select max(al.created_at) from audit_logs as al where al.user_id = ${me})
+                )::text)`
+              : sql<string | null>`null`
+            ).as('access'),
+          };
+        },
       }),
       this.db.$count(usersTable, where),
     ]);
@@ -525,9 +716,100 @@ export class SuperService {
       },
     });
     const byStatus = (st: string) => all.filter((s) => s.status === st).length;
+    // Not in legacy (2026-11-29): the enterprise revenue view.
+    // Paid plans whose end date has passed still count in MRR (as in legacy); they are listed as at risk.
+    const now = Date.now();
+    const lapsed = all
+      .filter(
+        (s) =>
+          (PLAN_PRICING[s.plan] ?? 0) > 0 &&
+          s.plan_expires_at &&
+          s.plan_expires_at.getTime() < now,
+      )
+      .sort(
+        (a, b) => a.plan_expires_at!.getTime() - b.plan_expires_at!.getTime(),
+      )
+      .map((s) => ({
+        id: Number(s.id),
+        slug: s.slug,
+        name: s.name,
+        plan: s.plan,
+        plan_expires_at: s.plan_expires_at!.toISOString().slice(0, 10),
+        mrr: PLAN_PRICING[s.plan] ?? 0,
+      }));
+    const expiringMrr = expiring.reduce(
+      (n, s) => n + (PLAN_PRICING[s.plan] ?? 0),
+      0,
+    );
+    // Individual (Bodhira Direct) plans: latest subscription per student, priced at the monthly list price.
+    const subRows = (
+      await this.db.execute<{
+        plan: string;
+        status: string;
+        n: string;
+      }>(sql`
+      select l.plan, l.status, count(*)::text as n from (
+        select distinct on (s.subscribable_id) s.plan, s.status
+          from subscriptions as s where s.subscribable_type = ${USER_MORPH}
+         order by s.subscribable_id, s.id desc) as l
+       group by l.plan, l.status`)
+    ).rows;
+    const indiv = new Map<
+      string,
+      {
+        plan: string;
+        name: string;
+        monthly: number;
+        active: number;
+        trialing: number;
+      }
+    >();
+    for (const r of subRows) {
+      const p = INDIVIDUAL_PLANS[r.plan];
+      const row = indiv.get(r.plan) ?? {
+        plan: r.plan,
+        name: p?.name ?? r.plan,
+        monthly: p?.monthly ?? 0,
+        active: 0,
+        trialing: 0,
+      };
+      if (r.status === 'active') row.active += Number(r.n);
+      if (r.status === 'trialing') row.trialing += Number(r.n);
+      indiv.set(r.plan, row);
+    }
+    const individual = [...indiv.values()].sort(
+      (a, b) => b.active * b.monthly - a.active * a.monthly,
+    );
+    const individualMrr = individual.reduce(
+      (n, p) => n + p.active * p.monthly,
+      0,
+    );
+    // Money actually collected, last 12 months: institution payments and individual invoices (₹).
+    const months = (
+      await this.db.execute<{
+        month: string;
+        institutions: string;
+        individuals: string;
+      }>(sql`
+      with m as (select to_char(date_trunc('month', now()) - (i || ' month')::interval, 'YYYY-MM') as month from generate_series(0, 11) as i)
+      select m.month,
+             coalesce((select sum(p.amount_paise) from payments as p where p.status in ('paid', 'captured', 'success') and to_char(p.created_at, 'YYYY-MM') = m.month), 0)::text as institutions,
+             coalesce((select sum(v.total_paise) from invoices as v where v.status = 'paid' and to_char(coalesce(v.paid_at, v.created_at), 'YYYY-MM') = m.month), 0)::text as individuals
+        from m order by m.month`)
+    ).rows;
     return {
       mrr,
       arr: mrr * 12,
+      lapsed,
+      lapsed_mrr: lapsed.reduce((n, s) => n + s.mrr, 0),
+      expiring_mrr: expiringMrr,
+      individual,
+      individual_mrr: individualMrr,
+      collected_12m: months.map((r) => ({
+        month: r.month,
+        institutions: Math.round(Number(r.institutions) / 100),
+        individuals: Math.round(Number(r.individuals) / 100),
+      })),
       by_plan: byPlan,
       by_status: {
         active: byStatus('active'),
@@ -608,7 +890,9 @@ export class SuperService {
 
   /**
    * SuperAdminService::systemHealth, for this stack: the same response shape,
-   * checking what the Node app depends on (database and file storage).
+   * checking what the Node app depends on (database, cache, queue and file storage).
+   * not in legacy: the rate-limit store and mail checks, and the `runtime`,
+   * `database`, `queue` and `integrations` blocks (2026-11-29). Never a secret.
    */
   async health() {
     const checks: {
@@ -632,6 +916,109 @@ export class SuperService {
     } catch (e) {
       checks.push({
         name: 'PostgreSQL Database',
+        status: 'down',
+        detail: String(e),
+        latency_ms: null,
+      });
+    }
+    const ms = (t: number) => Math.round((performance.now() - t) * 10) / 10;
+    const prod = process.env.NODE_ENV === 'production';
+    // Cache: put/get/forget on the database cache table (legacy's cache store).
+    const tc = performance.now();
+    try {
+      const key = `bodhira-cache-health:${randomBytes(4).toString('hex')}`;
+      await this.db.insert(cacheTable).values({
+        key,
+        value: 's:1:"1";',
+        expiration: BigInt(Math.floor(Date.now() / 1000) + 5),
+      });
+      const row = await this.db.query.cache.findFirst({
+        where: eq(cacheTable.key, key),
+      });
+      await this.db.delete(cacheTable).where(eq(cacheTable.key, key));
+      checks.push({
+        name: 'Cache',
+        status: row?.value === 's:1:"1";' ? 'healthy' : 'degraded',
+        detail: 'database',
+        latency_ms: ms(tc),
+      });
+    } catch (e) {
+      checks.push({
+        name: 'Cache',
+        status: 'down',
+        detail: String(e),
+        latency_ms: null,
+      });
+    }
+    // Queue: BullMQ with REDIS_URL, else jobs run inline in the API process.
+    let queue: Record<string, number> | null = null;
+    if (this.jobs.queued) {
+      const tq = performance.now();
+      try {
+        queue = (await this.jobs.counts()) ?? null;
+        checks.push({
+          name: 'Queue',
+          status: queue && queue.failed > 0 ? 'degraded' : 'healthy',
+          detail: `redis · ${queue?.waiting ?? 0} waiting, ${queue?.failed ?? 0} failed`,
+          latency_ms: ms(tq),
+        });
+      } catch (e) {
+        checks.push({
+          name: 'Queue',
+          status: 'down',
+          detail: e instanceof Error ? e.message : String(e),
+          latency_ms: null,
+        });
+      }
+    } else {
+      checks.push({
+        name: 'Queue',
+        status: 'healthy',
+        detail: 'inline (no REDIS_URL): jobs run in the API process',
+        latency_ms: null,
+      });
+    }
+    // Rate-limit store: Redis shared by all instances, else per-instance memory.
+    const redis = redisThrottlerStorage();
+    if (redis) {
+      try {
+        checks.push({
+          name: 'Rate-limit store',
+          status: 'healthy',
+          detail: 'redis (shared)',
+          latency_ms: await redis.ping(),
+        });
+      } catch (e) {
+        checks.push({
+          name: 'Rate-limit store',
+          status: 'degraded',
+          detail: `redis unreachable, counting in memory: ${e instanceof Error ? e.message : String(e)}`,
+          latency_ms: null,
+        });
+      }
+    } else {
+      checks.push({
+        name: 'Rate-limit store',
+        status: prod ? 'degraded' : 'healthy',
+        detail: 'in memory, per instance (no REDIS_URL)',
+        latency_ms: null,
+      });
+    }
+    // Mail: only a complete SMTP configuration sends in production.
+    try {
+      const m = await this.mail.view();
+      const smtp = m.mailer === 'smtp' && !!m.host;
+      checks.push({
+        name: 'Mail',
+        status: smtp || !prod ? 'healthy' : 'degraded',
+        detail: smtp
+          ? `smtp · ${m.host}:${m.port ?? ''}`
+          : `${m.mailer} mailer (mail is not sent)`,
+        latency_ms: null,
+      });
+    } catch (e) {
+      checks.push({
+        name: 'Mail',
         status: 'down',
         detail: String(e),
         latency_ms: null,
@@ -683,6 +1070,7 @@ export class SuperService {
       : checks.some((c) => c.status === 'down')
         ? 'down'
         : 'degraded';
+    const mem = process.memoryUsage();
     return {
       overall,
       checks,
@@ -690,6 +1078,88 @@ export class SuperService {
       node_version: process.version,
       app_url: process.env.WEB_URL ?? null,
       checked_at: iso8601(new Date()),
+      runtime: {
+        uptime_s: Math.round(process.uptime()),
+        started_at: iso8601(new Date(Date.now() - process.uptime() * 1000)),
+        platform: `${process.platform} ${process.arch}`,
+        timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+        cpus: os.cpus().length,
+        load_avg: os.loadavg().map((n) => Math.round(n * 100) / 100),
+        memory: {
+          rss: mem.rss,
+          heap_used: mem.heapUsed,
+          heap_total: mem.heapTotal,
+          system_total: os.totalmem(),
+          system_free: os.freemem(),
+        },
+      },
+      database: await this.databaseInfo(),
+      queue,
+      integrations: await Promise.all(
+        PROVIDER_NAMES.map(async (p) => {
+          const v = await this.integrations.view(p);
+          return {
+            provider: p,
+            configured: v.configured,
+            updated_at: v.updated_at,
+          };
+        }),
+      ),
+    };
+  }
+
+  /** not in legacy: PostgreSQL facts for the health page (null when a query is refused). */
+  private async databaseInfo() {
+    const one = async <T>(q: SQL): Promise<T | null> => {
+      try {
+        return ((await this.db.execute(q)).rows[0] as T) ?? null;
+      } catch {
+        return null;
+      }
+    };
+    const info = await one<{
+      version: string;
+      size: string;
+      started: string;
+      connections: string;
+      max_connections: string;
+    }>(sql`
+      select current_setting('server_version') as version,
+             pg_database_size(current_database())::text as size,
+             to_char(pg_postmaster_start_time() at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') as started,
+             (select count(*) from pg_stat_activity where datname = current_database())::text as connections,
+             current_setting('max_connections') as max_connections`);
+    const mig = await one<{ applied: string; last_at: string | null }>(sql`
+      select count(*)::text as applied, max(created_at)::text as last_at from drizzle.__drizzle_migrations`);
+    let tables: { name: string; rows: number; bytes: number }[];
+    try {
+      tables = (
+        await this.db.execute<{
+          name: string;
+          rows: string;
+          bytes: string;
+        }>(sql`
+          select relname as name, n_live_tup::text as rows, pg_total_relation_size(relid)::text as bytes
+            from pg_stat_user_tables order by pg_total_relation_size(relid) desc, relname limit 10`)
+      ).rows.map((r) => ({
+        name: r.name,
+        rows: Number(r.rows),
+        bytes: Number(r.bytes),
+      }));
+    } catch {
+      tables = [];
+    }
+    return {
+      version: info?.version ?? null,
+      size_bytes: info ? Number(info.size) : null,
+      started_at: info?.started ?? null,
+      connections: info ? Number(info.connections) : null,
+      max_connections: info ? Number(info.max_connections) : null,
+      migrations_applied: mig ? Number(mig.applied) : null,
+      last_migration_at: mig?.last_at
+        ? iso8601(new Date(Number(mig.last_at)))
+        : null,
+      tables,
     };
   }
 }

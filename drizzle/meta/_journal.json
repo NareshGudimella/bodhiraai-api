@@ -106,6 +106,34 @@
       "when": 1795798604834,
       "tag": "0014_phone_ten_digits",
       "breakpoints": true
+    },
+    {
+      "idx": 15,
+      "version": "7",
+      "when": 1795806421204,
+      "tag": "0015_roles_branches",
+      "breakpoints": true
+    },
+    {
+      "idx": 16,
+      "version": "7",
+      "when": 1795884771278,
+      "tag": "0016_curriculum_boards",
+      "breakpoints": true
+    },
+    {
+      "idx": 17,
+      "version": "7",
+      "when": 1795924884986,
+      "tag": "0017_subject_url_slugs",
+      "breakpoints": true
+    },
+    {
+      "idx": 18,
+      "version": "7",
+      "when": 1795938837716,
+      "tag": "0018_publish_when_ready",
+      "breakpoints": true
     }
   ]
 }

@@ -1,3 +1,4 @@
+import { publishLessonIfReady } from '../content/publish';
 import {
   Inject,
   Injectable,
@@ -245,6 +246,8 @@ export class VideoJobs
         })
         .where(mine)
         .returning({ id: lessons.id });
+      // not in legacy (2026-11-29): a lesson waiting to be published goes live now.
+      if (kept) await publishLessonIfReady(this.db, lessonId);
       if (!kept) {
         // Replaced or deleted while transcoding.
         await this.storage.deletePrivatePrefix(prefix);

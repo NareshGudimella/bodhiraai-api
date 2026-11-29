@@ -412,7 +412,7 @@ describe('Bodhira Direct and school content (e2e)', () => {
         .get('/api/v1/auth/me')
         .set(as('adminA'))
         .expect(200);
-      expect(admin.body.data.role_label).toBe('School Admin');
+      expect(admin.body.data.role_label).toBe('Institution Admin');
     });
 
     it('is managed by the super admin through /admin', async () => {

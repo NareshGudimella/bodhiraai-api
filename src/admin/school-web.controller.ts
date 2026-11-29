@@ -8,7 +8,16 @@ import {
   Param,
   Post,
 } from '@nestjs/common';
-import { and, eq, inArray, isNull, notInArray, sql } from 'drizzle-orm';
+import {
+  and,
+  eq,
+  inArray,
+  isNull,
+  notInArray,
+  sql,
+  type SQL,
+} from 'drizzle-orm';
+import { directSchoolId, individualSchool } from '../common/direct-school';
 import { CurrentUser, Roles } from '../common/decorators/auth.decorators';
 import { ApiException } from '../common/http/api.exception';
 import { ok } from '../common/http/api-response';
@@ -20,7 +29,7 @@ import {
   routeId,
 } from '../common/http/laravel';
 import { laravelValidate } from '../common/http/laravel-validator';
-import { Role } from '../common/roles';
+import { Role, RoleGroups } from '../common/roles';
 import { DB, type Db } from '../db/db';
 import { asc } from '../db/helpers';
 import {
@@ -32,7 +41,7 @@ import {
   users as usersTable,
 } from '../db/schema';
 import type { users } from '../db/types';
-import { eqOrNull } from './admin.service';
+import { eqOrNull, isBranchManager, isDirectStaff } from './admin.service';
 
 const USER_MODEL = 'App\\Models\\User';
 
@@ -41,10 +50,27 @@ const USER_MODEL = 'App\\Models\\User';
  * parent ↔ student links (Web\AdminController::linkChild/unlinkChild, the
  * userEdit page) and syllabus opt-in (Web\SchoolSyllabusController).
  */
+// not in legacy: the parent links are also open to a branch manager (its branch) and to
+// the Super Admin, Sales and Accounts (Bodhira Direct students and their parents only).
 @Controller('admin')
-@Roles(Role.Admin)
+@Roles(...RoleGroups.institutionStaff, ...RoleGroups.direct)
 export class SchoolWebController {
   constructor(@Inject(DB) private readonly db: Db) {}
+
+  /**
+   * Who `admin` may link: its school's (a branch manager: its branch's); for the
+   * Super Admin, Sales and Accounts, students and parents with no
+   * school or in Direct.
+   */
+  private scope(admin: users): SQL {
+    if (isDirectStaff(admin)) return individualSchool(usersTable.school_id);
+    return and(
+      eqOrNull(usersTable.school_id, admin.school_id),
+      isBranchManager(admin)
+        ? eq(usersTable.branch_id, admin.branch_id ?? -1n)
+        : undefined,
+    )!;
+  }
 
   /** Route-model binding plus AdminController::guard (bare 403 for another school). */
   private async user(admin: users, raw: string) {
@@ -53,7 +79,23 @@ export class SchoolWebController {
       where: eq(usersTable.id, id),
     });
     if (!u) throw modelNotFound('User', id);
-    if (u.school_id !== admin.school_id) throw forbidden();
+    if (isDirectStaff(admin)) {
+      const direct = await directSchoolId(this.db);
+      const inDirect = u.school_id === direct;
+      if (!(
+        // not in legacy: a student with no school is individual too (direct-school.ts).
+        ((u.role as Role) === Role.Student ||
+          (u.role as Role) === Role.Parent) &&
+        (u.school_id === null || inDirect)
+      ))
+        throw forbidden();
+    } else {
+      if (
+        u.school_id !== admin.school_id ||
+        (isBranchManager(admin) && u.branch_id !== admin.branch_id)
+      )
+        throw forbidden();
+    }
     return u;
   }
 
@@ -108,7 +150,7 @@ export class SchoolWebController {
       .from(usersTable)
       .where(
         and(
-          eqOrNull(usersTable.school_id, user.school_id),
+          this.scope(admin),
           eq(usersTable.role, isParent ? Role.Student : Role.Parent),
           notInArray(usersTable.id, otherIds),
         ),
@@ -161,7 +203,7 @@ export class SchoolWebController {
       this.db.query.users.findFirst({
         where: and(
           eq(usersTable.id, id),
-          eqOrNull(usersTable.school_id, admin.school_id),
+          this.scope(admin),
           eq(usersTable.role, role),
         ),
         orderBy: [asc(usersTable.id)],
@@ -181,6 +223,13 @@ export class SchoolWebController {
       orderBy: [asc(parent_student.id)],
     });
     const now = new Date();
+    // not in legacy: a parent linked to a Direct student moves into Bodhira Direct.
+    if (isDirectStaff(admin) && parent.school_id === null) {
+      await this.db
+        .update(usersTable)
+        .set({ school_id: await directSchoolId(this.db), updated_at: now })
+        .where(eq(usersTable.id, parent.id));
+    }
     if (!existing) {
       await this.db.insert(parent_student).values({
         parent_id: parent.id,
@@ -215,10 +264,7 @@ export class SchoolWebController {
         : [other.id, user.id];
     // AdminService::unlinkParentChild: the parent must be in the admin's school (any role).
     const parent = await this.db.query.users.findFirst({
-      where: and(
-        eq(usersTable.id, parentId),
-        eqOrNull(usersTable.school_id, admin.school_id),
-      ),
+      where: and(eq(usersTable.id, parentId), this.scope(admin)),
       orderBy: [asc(usersTable.id)],
     });
     if (!parent) throw modelNotFoundClass(USER_MODEL);
@@ -234,6 +280,7 @@ export class SchoolWebController {
   }
 
   /** SchoolSyllabusController::index: active syllabi and the ones the school opted into. */
+  @Roles(Role.Admin)
   @Get('syllabi')
   async syllabi(@CurrentUser() admin: users) {
     const school = admin.school_id
@@ -286,6 +333,7 @@ export class SchoolWebController {
   }
 
   /** SchoolSyllabusController::toggle: subscribe or unsubscribe (any syllabus, active or not). */
+  @Roles(Role.Admin)
   @Post('syllabi/:syllabus/toggle')
   @HttpCode(200)
   async toggleSyllabus(

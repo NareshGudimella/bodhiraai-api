@@ -11,17 +11,16 @@ import { isDevelopment, otpDelivery } from '../config/env';
 import { Msg91Client } from '../integrations/msg91.client';
 import type { SmsConfig } from '../integrations/integrations';
 import { ApiException, ValidationFailed } from '../common/http/api.exception';
-import { phpJsonEncode } from '../common/http/laravel';
 import { laravelValidate } from '../common/http/laravel-validator';
 import { toModel } from '../common/http/eloquent';
 import { abilitiesFor, Role } from '../common/roles';
+import { resolveIndividualPlan, startTrial } from '../billing/trial';
 import { DB, type Db } from '../db/db';
 import { directSchoolId } from '../common/direct-school';
 import {
   otp_attempts,
-  plans,
   schools,
-  subscriptions,
+  boards as boardsTable,
   syllabi,
   users as usersTable,
 } from '../db/schema';
@@ -48,10 +47,10 @@ export function detectField(value: string): 'email' | 'phone' | 'username' {
 /** security: not in legacy. Wrong OTP codes allowed before the code is invalidated. */
 export const OTP_MAX_ATTEMPTS = 5;
 
-/** security: not in legacy. Roles that may sign in with a phone OTP (never the admin and CMS roles). */
+/** security: not in legacy. Roles that may sign in with a phone OTP (never the admin, branch_manager, staff and CMS roles). */
 const OTP_ROLES: string[] = [Role.Student, Role.Teacher, Role.Parent];
 
-/** security: not in legacy. Roles that self-register as pending until the school approves. */
+/** security: not in legacy. Roles that self-register as pending until the school approves (self sign-up is student/teacher/parent only; branch managers and staff are created by an admin). */
 const NEEDS_APPROVAL: string[] = [Role.Teacher, Role.Parent];
 
 /** Digits only, so `+91 98123-45670` and `919812345670` count as one phone. */
@@ -92,7 +91,7 @@ export class AuthService {
   private async withSchool(id: bigint) {
     const row = await this.db.query.users.findFirst({
       where: eq(usersTable.id, id),
-      with: { schools: true },
+      with: { schools: true, branches: true },
     });
     if (!row) throw new Error(`No users record for id ${id}`);
     return row;
@@ -204,19 +203,8 @@ export class AuthService {
     return { result: await this.session(user), message: 'Account created.' };
   }
 
-  /** RegisterController::resolvePlan: an active individual plan by key. */
-  private async resolvePlan(key: unknown) {
-    if (typeof key !== 'string' || !key) return null;
-    return (
-      (await this.db.query.plans.findFirst({
-        where: and(
-          eq(plans.key, key),
-          eq(plans.audience, 'individual'),
-          eq(plans.is_active, true),
-        ),
-        orderBy: [asc(plans.id)],
-      })) ?? null
-    );
+  private resolvePlan(key: unknown) {
+    return resolveIndividualPlan(this.db, key);
   }
 
   /** RegisterController::show: active syllabi by board, and the plan picked on /pricing. */
@@ -229,14 +217,29 @@ export class AuthService {
         asc(syllabi.grade),
         asc(syllabi.id),
       ],
-      columns: { id: true, board: true, grade: true, name: true },
+      columns: {
+        id: true,
+        board: true,
+        grade: true,
+        name: true,
+        academic_year: true,
+        term: true,
+      },
     });
     const boards = new Map<string, typeof rows>();
     for (const r of rows)
       boards.set(r.board, [...(boards.get(r.board) ?? []), r]);
     const plan = await this.resolvePlan(planKey);
+    // not in legacy: the readable board name beside its code
+    const names = new Map(
+      (await this.db.select().from(boardsTable)).map((b) => [b.code, b.name]),
+    );
     return {
-      syllabi: [...boards].map(([board, syllabi]) => ({ board, syllabi })),
+      syllabi: [...boards].map(([board, syllabi]) => ({
+        board,
+        board_name: names.get(board) ?? board,
+        syllabi,
+      })),
       plan: plan ? toModel('plans', plan) : null,
       cycle:
         cycleParam === 'monthly' || cycleParam === 'yearly'
@@ -293,20 +296,13 @@ export class AuthService {
       })
       .returning();
 
-    const trialDays = plan?.trial_days ?? 7;
-    const [sub] = await this.db
-      .insert(subscriptions)
-      .values({
-        subscribable_type: 'App\\Models\\User',
-        subscribable_id: user.id,
-        plan: plan?.key ?? 'trial',
-        status: 'trialing',
-        trial_ends_at: new Date(now.getTime() + trialDays * 86_400_000),
-        meta: phpJsonEncode({ cycle, selected_plan: plan?.key ?? null }),
-        created_at: now,
-        updated_at: now,
-      })
-      .returning();
+    const { sub, trialDays } = await startTrial(
+      this.db,
+      user.id,
+      plan,
+      cycle,
+      now,
+    );
 
     const paid = !!plan && (plan.monthly_price > 0 || plan.yearly_price > 0);
     return {

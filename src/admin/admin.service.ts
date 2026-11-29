@@ -1,5 +1,5 @@
 import { Inject, Injectable } from '@nestjs/common';
-import { insertWithSlug, SLUG_WORD } from '../common/slug';
+import { insertWithSlug, SLUG_WORD, uniqueViolation } from '../common/slug';
 import { assertSeatFree, seatsUsed } from '../common/seats';
 import { directSchoolId, individualSchool } from '../common/direct-school';
 import {
@@ -22,7 +22,8 @@ import {
   forbidden,
   parseLaravelDate,
 } from '../common/http/laravel';
-import { Role, roleLabel } from '../common/roles';
+import { Role, RoleGroups, roleLabel } from '../common/roles';
+import { resolveIndividualPlan, startTrial } from '../billing/trial';
 import { DB, type Db } from '../db/db';
 import { asc, containsCi, countOf, myAsc, myDesc } from '../db/helpers';
 import {
@@ -35,6 +36,7 @@ import {
   lesson_progress,
   quiz_attempts,
   school_syllabus,
+  branches as branchesTable,
   schools,
   subjects as subjectsTable,
   users as usersTable,
@@ -85,17 +87,39 @@ export const onDay = (col: AnyColumn, d: Date) =>
  * Bodhira Direct, the default school, which the Super Admin runs.
  */
 export const adminUsers = (admin: users): SQL =>
-  admin.school_id !== null
-    ? eq(usersTable.school_id, admin.school_id)
-    : admin.role === (Role.SuperAdmin as string)
-      ? individualSchool(usersTable.school_id)
-      : isNull(usersTable.school_id);
+  isBranchManager(admin)
+    ? // not in legacy: a branch manager sees the students, teachers and parents of its branch only.
+      and(
+        eq(usersTable.school_id, admin.school_id ?? -1n),
+        eq(usersTable.branch_id, branchOf(admin)),
+        inArray(usersTable.role, USER_ROLES),
+      )!
+    : admin.school_id !== null
+      ? eq(usersTable.school_id, admin.school_id)
+      : admin.role === (Role.SuperAdmin as string)
+        ? individualSchool(usersTable.school_id)
+        : isNull(usersTable.school_id);
+
+/** not in legacy: a branch_manager (always tied to one branch of its institution). */
+export const isBranchManager = (u: { role: string }) =>
+  u.role === (Role.BranchManager as string);
+/** A branch manager's branch; -1 (matches nothing) if it has none. */
+const branchOf = (u: { branch_id: bigint | null }) => u.branch_id ?? -1n;
+
+/** The classes an admin manages: the school's (for a branch manager, its branch's). classes.school_id is NOT NULL. */
+export const adminClasses = (admin: users): SQL =>
+  and(
+    eq(classesTable.school_id, classSchool(admin.school_id)),
+    isBranchManager(admin)
+      ? eq(classesTable.branch_id, branchOf(admin))
+      : undefined,
+  )!;
 
 /** guardSameSchool for a user, letting a super admin manage Bodhira Direct members too (adminUsers). */
 export async function guardSameSchoolUser(
   db: Db,
   admin: users,
-  user: { school_id: bigint | null },
+  user: { school_id: bigint | null; branch_id: bigint | null; role: string },
 ) {
   if (
     admin.school_id === null &&
@@ -105,15 +129,22 @@ export async function guardSameSchoolUser(
   )
     return;
   guardSameSchool(admin, user);
+  if (isBranchManager(admin) && !USER_ROLES.includes(user.role as Role))
+    throw forbidden();
 }
 
 /** `$model->school_id !== $admin->school_id` → 403 (null matches null, like PHP). */
 export function guardSameSchool(
   admin: users,
-  model: { school_id: bigint | null },
+  model: { school_id: bigint | null; branch_id?: bigint | null },
 ) {
   if (model.school_id !== admin.school_id) {
     throw new ApiException('Resource belongs to a different school.', 403);
+  }
+  // not in legacy: a branch manager reaches its own branch only (a missing
+  // branch_id on `model` never matches, so a caller that forgets it fails closed).
+  if (isBranchManager(admin) && model.branch_id !== admin.branch_id) {
+    throw new ApiException('Resource belongs to a different branch.', 403);
   }
 }
 
@@ -121,7 +152,9 @@ export function guardSameSchool(
  * classes.school_id is NOT NULL: for a super admin (no school) Laravel's
  * `where('school_id', null)` matches nothing, so match an impossible id.
  */
-const classSchool = (sid: bigint | null) => sid ?? -1n;
+function classSchool(sid: bigint | null) {
+  return sid ?? -1n;
+}
 
 /** DATE value for a validated date string. */
 const dateValue = (v: unknown) =>
@@ -131,8 +164,26 @@ const dateValue = (v: unknown) =>
       )
     : null;
 
-/** Roles a school admin may create and re-assign (legacy `Rule::in`). */
-export const EDITABLE_ROLES = [Role.Student, Role.Teacher, Role.Parent];
+/** Roles a school admin may create and re-assign (legacy `Rule::in`); a branch manager manages these. */
+export const USER_ROLES = [Role.Student, Role.Teacher, Role.Parent];
+/** not in legacy: an institution admin also manages its branch managers. */
+export const EDITABLE_ROLES = [...USER_ROLES, Role.BranchManager];
+
+/** The role a user being edited is locked to, if any (admins and staff keep theirs; a branch manager too). */
+export const lockedRoleOf = (target: { role: string }) =>
+  USER_ROLES.includes(target.role as Role) ? undefined : target.role;
+
+/** Staff who add Bodhira Direct students and link their parents (no school of their own). */
+export const isDirectStaff = (u: { role: string }) =>
+  (RoleGroups.direct as string[]).includes(u.role);
+
+/** The columns of a branch shown on a user or class. */
+export const BRANCH_REF = {
+  id: true,
+  public_id: true,
+  name: true,
+  code: true,
+} as const;
 
 /** Port of App\Services\AdminService (school admin; super admins act on school_id NULL). */
 @Injectable()
@@ -176,7 +227,7 @@ export class AdminService {
       await this.db
         .select({ id: classesTable.id })
         .from(classesTable)
-        .where(eq(classesTable.school_id, classSchool(sid)))
+        .where(adminClasses(admin))
         .orderBy(asc(classesTable.id))
     ).map((c) => c.id);
     const signups = await this.db.query.users.findMany({
@@ -247,10 +298,12 @@ export class AdminService {
     q: string | null,
     perPage: number,
     page: number,
+    branchId: bigint | null = null,
   ) {
     const where = and(
       adminUsers(admin),
       role ? eq(usersTable.role, role) : undefined,
+      branchId ? eq(usersTable.branch_id, branchId) : undefined,
       q
         ? or(
             containsCi(usersTable.name, q),
@@ -265,6 +318,7 @@ export class AdminService {
         orderBy: [asc(usersTable.name), asc(usersTable.id)],
         offset: (page - 1) * perPage,
         limit: perPage,
+        with: { branches: { columns: BRANCH_REF } },
       }),
       this.db.$count(usersTable, where),
     ]);
@@ -316,10 +370,56 @@ export class AdminService {
     }
   }
 
+  /**
+   * not in legacy: the branch a new or edited user belongs to. A branch manager's
+   * users are always in its branch; an admin picks one (optional, required for a
+   * branch manager). It must belong to the actor's institution (Bodhira Direct has none).
+   */
+  private async resolveBranch(
+    admin: users,
+    role: string,
+    data: Record<string, unknown>,
+  ): Promise<bigint | null> {
+    if (isBranchManager(admin)) return admin.branch_id;
+    const id =
+      data.branch_id == null ? null : BigInt(data.branch_id as string | number);
+    if (id === null) {
+      if (role === (Role.BranchManager as string))
+        throw ValidationFailed.field(
+          'branch_id',
+          'A branch manager needs a branch.',
+        );
+      return null;
+    }
+    await this.assertBranch(admin.school_id, id);
+    return id;
+  }
+
+  /** 422 on `branch_id` unless the branch belongs to the school. */
+  async assertBranch(schoolId: bigint | null, id: bigint) {
+    const b = schoolId
+      ? await this.db.query.branches.findFirst({
+          where: and(
+            eq(branchesTable.id, id),
+            eq(branchesTable.school_id, schoolId),
+          ),
+          columns: { id: true },
+        })
+      : null;
+    if (!b)
+      throw ValidationFailed.field(
+        'branch_id',
+        'The selected branch does not belong to your institution.',
+      );
+  }
+
   /** AdminService::createUser (username: typed → normalised; students → generated). */
   async createUser(admin: users, data: Record<string, unknown>) {
     const s = (k: string) => (typeof data[k] === 'string' ? data[k] : null);
     const role = s('role')!;
+    if (role === (Role.BranchManager as string) && !s('email'))
+      throw ValidationFailed.field('email', 'The email field is required.');
+    const branchId = await this.resolveBranch(admin, role, data);
     const explicit = (s('username') ?? '').trim();
     const username = explicit
       ? explicit.replace(/[^a-z0-9\-_.]/gi, '').toLowerCase()
@@ -327,16 +427,22 @@ export class AdminService {
         ? await this.roster.generateUsername(admin, s('name')!, s('grade'))
         : null;
     const now = new Date();
+    const direct = await directSchoolId(this.db);
+    // not in legacy: a student the Super Admin, Sales or Accounts add joins Bodhira Direct.
+    const schoolId =
+      admin.school_id ??
+      (isDirectStaff(admin) && role === (Role.Student as string)
+        ? direct
+        : null);
     const [row] = await this.db
       .insert(usersTable)
       .values({
-        // not in legacy: a student a super admin adds joins Bodhira Direct.
-        school_id:
-          admin.school_id ??
-          (admin.role === (Role.SuperAdmin as string) &&
-          role === (Role.Student as string)
-            ? await directSchoolId(this.db)
-            : null),
+        school_id: schoolId,
+        branch_id: branchId,
+        syllabus_id:
+          data.syllabus_id == null
+            ? null
+            : BigInt(data.syllabus_id as string | number),
         name: s('name')!,
         email: s('email'),
         phone: s('phone'),
@@ -351,6 +457,20 @@ export class AdminService {
         updated_at: now,
       })
       .returning();
+    // not in legacy: fixes a gap, an admin-added Direct student got no subscription
+    // (so the paywall locked them out). Same trial as self sign-up.
+    if (
+      row.role === (Role.Student as string) &&
+      schoolId &&
+      schoolId === direct
+    )
+      await startTrial(
+        this.db,
+        row.id,
+        await resolveIndividualPlan(this.db, data.plan_key),
+        'monthly',
+        now,
+      );
     return row;
   }
 
@@ -361,7 +481,7 @@ export class AdminService {
     const fields: Record<string, unknown> = {};
     // Not in legacy: an admin / super admin account keeps its role (the edit
     // form locks the role select; legacy's `in:` rule also refused 'admin').
-    const lockRole = !EDITABLE_ROLES.includes(user.role as Role);
+    const lockRole = !USER_ROLES.includes(user.role as Role);
     for (const k of [
       'name',
       'email',
@@ -374,6 +494,9 @@ export class AdminService {
       if (k in data) fields[k] = data[k];
     }
     if ('dob' in data) fields.dob = dateValue(data.dob);
+    // not in legacy: the branch (a branch manager can't move users out of its branch).
+    if ('branch_id' in data && !isBranchManager(admin))
+      fields.branch_id = await this.resolveBranch(admin, user.role, data);
     const newPassword = typeof data.password === 'string' && data.password;
     if (newPassword) fields.password = await hashPassword(newPassword);
     const [row] = await this.db
@@ -394,7 +517,8 @@ export class AdminService {
    * by the super admin at /super/schools/:school/admins).
    */
   private guardManageable(admin: users, user: users) {
-    if (user.id !== admin.id && !EDITABLE_ROLES.includes(user.role as Role))
+    const roles = isBranchManager(admin) ? USER_ROLES : EDITABLE_ROLES;
+    if (user.id !== admin.id && !roles.includes(user.role as Role))
       throw forbidden();
   }
 
@@ -424,13 +548,16 @@ export class AdminService {
 
   classes(admin: users) {
     return this.db.query.classes.findMany({
-      where: eq(classesTable.school_id, classSchool(admin.school_id)),
+      where: adminClasses(admin),
       orderBy: [
         asc(classesTable.grade),
         asc(classesTable.section),
         asc(classesTable.id),
       ],
-      with: { users: { columns: { name: true } } },
+      with: {
+        users: { columns: { name: true } },
+        branches: { columns: BRANCH_REF },
+      },
       extras: (t) => ({
         students_count: countOf(class_student, 'class_id', t.id).as(
           'students_count',
@@ -455,13 +582,20 @@ export class AdminService {
   ) {
     const u = await this.db.query.users.findFirst({
       where: eq(usersTable.id, id),
-      columns: { role: true, school_id: true },
+      columns: { role: true, school_id: true, branch_id: true },
     });
+    // not in legacy: a branch manager picks people of its branch (a teacher with
+    // no branch teaches across branches, so it may be assigned too).
+    const branchOk =
+      !isBranchManager(admin) ||
+      u?.branch_id === admin.branch_id ||
+      (role === Role.Teacher && u?.branch_id === null);
     if (
       !u ||
       !admin.school_id ||
       u.school_id !== admin.school_id ||
-      u.role !== (role as string)
+      u.role !== (role as string) ||
+      !branchOk
     ) {
       throw ValidationFailed.field(field, message);
     }
@@ -477,6 +611,12 @@ export class AdminService {
         'The selected class teacher must be a teacher of your school.',
       );
     }
+    let branchId: bigint | null = null;
+    if (isBranchManager(admin)) branchId = admin.branch_id;
+    else if (data.branch_id != null) {
+      branchId = BigInt(data.branch_id as string | number);
+      await this.assertBranch(admin.school_id, branchId);
+    }
     const now = new Date();
     const [row] = await insertWithSlug(
       this.db,
@@ -490,6 +630,7 @@ export class AdminService {
           .values({
             slug,
             school_id: admin.school_id!,
+            branch_id: branchId,
             grade: data.grade as string,
             section: data.section as string,
             class_teacher_id:
@@ -502,7 +643,12 @@ export class AdminService {
             updated_at: now,
           })
           .returning(),
-    );
+    ).catch((e: unknown) => {
+      // security: not in legacy: a duplicate class is a 422 on `section`, not a 500.
+      if (uniqueViolation(e) === 'classes_unique')
+        throw ValidationFailed.field('section', 'This class already exists.');
+      throw e;
+    });
     return row;
   }
 
@@ -511,6 +657,7 @@ export class AdminService {
       where: eq(classesTable.id, classId),
       with: {
         users: { columns: { name: true } },
+        branches: { columns: BRANCH_REF },
         class_student: {
           orderBy: (t) => [asc(t.student_id), asc(t.id)],
           with: {
@@ -552,6 +699,8 @@ export class AdminService {
         section: c.section,
         academic_year: c.academic_year,
         class_teacher: c.users?.name ?? null,
+        branch_id: c.branch_id, // not in legacy
+        branch: c.branches, // not in legacy
       },
       students: c.class_student.map((r) => ({
         id: r.users.id,
@@ -577,7 +726,11 @@ export class AdminService {
   /** syncWithoutDetaching: attach, or update the pivot of an existing link. */
   async enrol(
     admin: users,
-    classSchool: { id: bigint; school_id: bigint },
+    classSchool: {
+      id: bigint;
+      school_id: bigint;
+      branch_id?: bigint | null;
+    },
     studentId: bigint,
     rollNo: string | null,
   ) {
@@ -607,7 +760,11 @@ export class AdminService {
 
   async unenrol(
     admin: users,
-    classSchool: { id: bigint; school_id: bigint },
+    classSchool: {
+      id: bigint;
+      school_id: bigint;
+      branch_id?: bigint | null;
+    },
     studentId: bigint,
   ) {
     guardSameSchool(admin, classSchool);
@@ -623,7 +780,11 @@ export class AdminService {
 
   async linkSubject(
     admin: users,
-    classSchool: { id: bigint; school_id: bigint },
+    classSchool: {
+      id: bigint;
+      school_id: bigint;
+      branch_id?: bigint | null;
+    },
     subjectId: bigint,
     teacherId: bigint | null,
   ) {
@@ -681,7 +842,11 @@ export class AdminService {
 
   async unlinkSubject(
     admin: users,
-    classSchool: { id: bigint; school_id: bigint },
+    classSchool: {
+      id: bigint;
+      school_id: bigint;
+      branch_id?: bigint | null;
+    },
     subjectId: bigint,
   ) {
     guardSameSchool(admin, classSchool);
@@ -713,9 +878,8 @@ export class AdminService {
   }
 
   async analytics(admin: users) {
-    const sid = admin.school_id;
     const classes = await this.db.query.classes.findMany({
-      where: eq(classesTable.school_id, classSchool(sid)),
+      where: adminClasses(admin),
       orderBy: [asc(classesTable.id)],
       with: {
         class_student: {

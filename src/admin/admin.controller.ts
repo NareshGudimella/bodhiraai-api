@@ -1,4 +1,4 @@
-import { PHONE_FORMAT, NEW_PASSWORD_RULES } from '../common/http/rules';
+import { ID_MAX, PHONE_FORMAT, NEW_PASSWORD_RULES } from '../common/http/rules';
 import {
   Body,
   Controller,
@@ -11,7 +11,7 @@ import {
   Post,
   Query,
 } from '@nestjs/common';
-import { and, eq, notInArray } from 'drizzle-orm';
+import { and, eq, isNull, notInArray, or } from 'drizzle-orm';
 import { CurrentUser, Roles } from '../common/decorators/auth.decorators';
 import { ok } from '../common/http/api-response';
 import { ApiException } from '../common/http/api.exception';
@@ -19,11 +19,12 @@ import { AdminContentService } from './admin-content.service';
 import { modelNotFound, routeId } from '../common/http/laravel';
 import { laravelValidate } from '../common/http/laravel-validator';
 import { pageFrom, pageMeta } from '../common/http/paginate';
-import { Role } from '../common/roles';
+import { Role, RoleGroups } from '../common/roles';
 import { DB, type Db } from '../db/db';
 import { asc } from '../db/helpers';
 import {
   class_student,
+  branches,
   class_subject,
   classes,
   subjects,
@@ -33,8 +34,12 @@ import type { users } from '../db/types';
 import { classLabel } from '../teacher/teacher.service';
 import {
   AdminService,
+  BRANCH_REF,
   EDITABLE_ROLES,
+  USER_ROLES,
   adminUsers,
+  isBranchManager,
+  lockedRoleOf,
   eqOrNull,
   guardSameSchool,
   guardSameSchoolUser,
@@ -44,7 +49,11 @@ import { signedFileUrl } from '../storage/file-url';
 const ROLES = Object.values(Role).join(',');
 
 /** AdminApiController::validateUser (with `->ignore($user->id)` on update). */
-const userRules = (ignore?: bigint, lockedRole?: string) => {
+const userRules = (
+  ignore?: bigint,
+  lockedRole?: string,
+  creatable: Role[] = USER_ROLES,
+) => {
   const u = ignore ? `,${ignore}` : '';
   return {
     name: ['required', 'string', 'max:120'],
@@ -64,7 +73,9 @@ const userRules = (ignore?: bigint, lockedRole?: string) => {
       `unique:users,username${u}`,
     ],
     // Not in legacy: an admin account being edited may only keep its own role.
-    role: ['required', `in:${lockedRole ?? 'student,teacher,parent'}`],
+    role: ['required', `in:${lockedRole ?? creatable.join(',')}`],
+    // not in legacy: the branch (optional; required for a branch manager, checked in AdminService).
+    branch_id: ['nullable', 'integer', 'min:1', `max:${ID_MAX}`],
     gender: ['nullable', 'string', 'max:10'],
     grade: ['nullable', 'string', 'max:10'],
     dob: ['nullable', 'date', 'before:today', 'after:1900-01-01'],
@@ -80,7 +91,7 @@ const SUBJECTS_READ_ONLY = "Subjects come from the Super Admin's curricula.";
 
 /** /api/v1/admin/* — port of Api\V1\Admin\AdminApiController (admins and super admins). */
 @Controller('admin')
-@Roles(Role.Admin, Role.SuperAdmin)
+@Roles(...RoleGroups.institutionStaff, Role.SuperAdmin)
 export class AdminController {
   constructor(
     private readonly admin: AdminService,
@@ -101,7 +112,7 @@ export class AdminController {
     const id = routeId(raw, 'Klass');
     const c = await this.db.query.classes.findFirst({
       where: eq(classes.id, id),
-      columns: { id: true, school_id: true },
+      columns: { id: true, school_id: true, branch_id: true },
     });
     if (!c) throw modelNotFound('Klass', id);
     return c;
@@ -131,6 +142,7 @@ export class AdminController {
       role: ['nullable', `in:${ROLES}`],
       q: ['nullable', 'string', 'max:120'],
       per_page: ['nullable', 'integer', 'min:1', 'max:100'],
+      branch_id: ['nullable', 'integer', 'min:1', `max:${ID_MAX}`], // not in legacy
     });
     const perPage = data.per_page ? Number(data.per_page) : 20;
     const page = pageFrom(query.page);
@@ -140,6 +152,7 @@ export class AdminController {
       (data.q as string | null) ?? null,
       perPage,
       page,
+      data.branch_id ? BigInt(data.branch_id as string) : null,
     );
     return ok(
       items.map((u) => ({
@@ -151,6 +164,8 @@ export class AdminController {
         role: u.role,
         grade: u.grade,
         status: u.status,
+        branch_id: u.branch_id, // not in legacy
+        branch: u.branches ?? null, // not in legacy
         // not in legacy API: the Blade list shows avatars (signed: security: not in legacy)
         avatar: signedFileUrl(u.avatar),
       })),
@@ -161,7 +176,16 @@ export class AdminController {
 
   @Post('users')
   async createUser(@CurrentUser() user: users, @Body() body: unknown) {
-    const data = await laravelValidate(this.db, body, userRules());
+    const data = await laravelValidate(
+      this.db,
+      body,
+      // not in legacy: an institution admin may also create branch managers.
+      userRules(
+        undefined,
+        undefined,
+        user.role === (Role.Admin as string) ? EDITABLE_ROLES : USER_ROLES,
+      ),
+    );
     await this.admin.enforceSeatCap(user, data.role as string);
     const created = await this.admin.createUser(user, data);
     return ok(
@@ -181,6 +205,12 @@ export class AdminController {
   async user(@CurrentUser() user: users, @Param('user') raw: string) {
     const u = await this.findUser(raw);
     await guardSameSchoolUser(this.db, user, u);
+    const branch = u.branch_id
+      ? ((await this.db.query.branches.findFirst({
+          where: eq(branches.id, u.branch_id),
+          columns: BRANCH_REF,
+        })) ?? null)
+      : null;
     return ok({
       id: u.id,
       public_id: u.public_id, // not in legacy
@@ -193,6 +223,8 @@ export class AdminController {
       grade: u.grade,
       dob: u.dob ? u.dob.toISOString().slice(0, 10) : null,
       status: u.status,
+      branch_id: u.branch_id, // not in legacy
+      branch, // not in legacy
     });
   }
 
@@ -206,10 +238,7 @@ export class AdminController {
     const data = await laravelValidate(
       this.db,
       body,
-      userRules(
-        target.id,
-        EDITABLE_ROLES.includes(target.role as Role) ? undefined : target.role,
-      ),
+      userRules(target.id, lockedRoleOf(target)),
     );
     const u = await this.admin.updateUser(user, target, data);
     return ok({ id: u.id, public_id: u.public_id }, 'User updated.');
@@ -234,6 +263,8 @@ export class AdminController {
         section: c.section,
         academic_year: c.academic_year,
         class_teacher: c.users?.name ?? null,
+        branch_id: c.branch_id, // not in legacy
+        branch: c.branches ?? null, // not in legacy
         students_count: c.students_count,
         subjects_count: c.subjects_count,
       })),
@@ -247,9 +278,13 @@ export class AdminController {
       section: ['required', 'string', 'max:10'],
       academic_year: ['nullable', 'string', 'max:9'],
       class_teacher_id: ['nullable', 'exists:users,id'],
+      branch_id: ['nullable', 'integer', 'min:1', `max:${ID_MAX}`], // not in legacy
     });
     const c = await this.admin.createClass(user, data);
-    return ok({ id: c.id, slug: c.slug }, 'Class created.');
+    return ok(
+      { id: c.id, slug: c.slug, branch_id: c.branch_id },
+      'Class created.',
+    );
   }
 
   @Get('classes/:class')
@@ -319,7 +354,21 @@ export class AdminController {
       this.db
         .select({ id: usersTable.id, name: usersTable.name })
         .from(usersTable)
-        .where(and(adminUsers(user), eq(usersTable.role, Role.Teacher)))
+        .where(
+          and(
+            // not in legacy: a branch manager also assigns the teachers that have no branch.
+            isBranchManager(user)
+              ? and(
+                  eq(usersTable.school_id, user.school_id ?? -1n),
+                  eq(usersTable.role, Role.Teacher),
+                  or(
+                    eq(usersTable.branch_id, user.branch_id ?? -1n),
+                    isNull(usersTable.branch_id),
+                  ),
+                )
+              : and(adminUsers(user), eq(usersTable.role, Role.Teacher)),
+          ),
+        )
         .orderBy(asc(usersTable.name), asc(usersTable.id)),
     ]);
     return ok({

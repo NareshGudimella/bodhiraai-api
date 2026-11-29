@@ -27,7 +27,7 @@ import {
   sameJson,
 } from '../common/http/laravel';
 import { laravelValidate } from '../common/http/laravel-validator';
-import { Role } from '../common/roles';
+import { RoleGroups } from '../common/roles';
 import { DB, type Db } from '../db/db';
 import { countOf } from '../db/helpers';
 import {
@@ -79,7 +79,7 @@ function jsonField(raw: unknown): string | null {
  * section builder. Pages bind by slug, sections by id.
  */
 @Controller('cms')
-@Roles(Role.SuperAdmin, Role.WebAdmin)
+@Roles(...RoleGroups.cmsContent)
 export class CmsPagesController {
   constructor(
     @Inject(DB) private readonly db: Db,

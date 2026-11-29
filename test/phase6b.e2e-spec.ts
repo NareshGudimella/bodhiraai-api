@@ -38,7 +38,7 @@ describe('Marketing site (e2e)', () => {
     const db = app.get<Db>(DB);
     for (const [who, email, role] of [
       ['super', 'super@bodhira.test', 'super_admin'],
-      ['content', 'cms@bodhira.com', 'content_manager'],
+      ['content', 'webstudio@bodhira.test', 'cms_manager'],
       ['teacher', 'teacher@bodhira.test', 'teacher'],
     ]) {
       const user = (await db.query.users.findFirst({

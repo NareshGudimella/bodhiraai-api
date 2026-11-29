@@ -16,7 +16,7 @@ import { ApiException } from '../common/http/api.exception';
 import { ok } from '../common/http/api-response';
 import { cleanInput } from '../common/http/transform-request.middleware';
 import { toStr } from '../common/http/laravel';
-import { Role } from '../common/roles';
+import { Role, RoleGroups } from '../common/roles';
 import { DB, type Db } from '../db/db';
 import { site_settings } from '../db/schema';
 import type { users } from '../db/types';
@@ -48,7 +48,7 @@ import {
  * main images.
  */
 @Controller('cms/images')
-@Roles(Role.SuperAdmin, Role.WebAdmin, Role.ContentManager)
+@Roles(...RoleGroups.cmsContent)
 export class SiteImagesController {
   constructor(
     @Inject(DB) private readonly db: Db,

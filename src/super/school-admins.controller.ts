@@ -9,11 +9,12 @@ import {
   Patch,
   Post,
 } from '@nestjs/common';
-import { Roles } from '../common/decorators/auth.decorators';
+import { CurrentUser, Roles } from '../common/decorators/auth.decorators';
+import type { users } from '../db/types';
 import { assertNotDirect } from '../common/direct-school';
 import { ok } from '../common/http/api-response';
 import { laravelValidate } from '../common/http/laravel-validator';
-import { Role } from '../common/roles';
+import { RoleGroups } from '../common/roles';
 import { DB, type Db } from '../db/db';
 import {
   SchoolAdminsService,
@@ -52,7 +53,7 @@ const adminRules = (ignore?: bigint) => {
  * Bodhira Direct.
  */
 @Controller('super/schools/:school/admins')
-@Roles(Role.SuperAdmin)
+@Roles(...RoleGroups.institutions)
 export class SchoolAdminsController {
   constructor(
     private readonly sup: SuperService,
@@ -61,14 +62,18 @@ export class SchoolAdminsController {
   ) {}
 
   @Get()
-  async list(@Param('school') raw: string) {
-    const school = await this.sup.findSchool(raw);
+  async list(@CurrentUser() user: users, @Param('school') raw: string) {
+    const school = await this.sup.findSchool(raw, user);
     return ok((await this.admins.list(school)).map(schoolAdminResource));
   }
 
   @Post()
-  async create(@Param('school') raw: string, @Body() body: unknown) {
-    const school = await this.sup.findSchool(raw);
+  async create(
+    @CurrentUser() user: users,
+    @Param('school') raw: string,
+    @Body() body: unknown,
+  ) {
+    const school = await this.sup.findSchool(raw, user);
     assertNotDirect(school, NO_ADMIN);
     const data = await laravelValidate(this.db, body, adminRules());
     const u = await this.admins.create(school, data);
@@ -77,11 +82,12 @@ export class SchoolAdminsController {
 
   @Patch(':user')
   async update(
+    @CurrentUser() user: users,
     @Param('school') raw: string,
     @Param('user') rawUser: string,
     @Body() body: unknown,
   ) {
-    const school = await this.sup.findSchool(raw);
+    const school = await this.sup.findSchool(raw, user);
     assertNotDirect(school, NO_ADMIN);
     const target = await this.admins.find(school, rawUser);
     const data = await laravelValidate(this.db, body, adminRules(target.id));
@@ -91,8 +97,12 @@ export class SchoolAdminsController {
 
   @Post(':user/toggle')
   @HttpCode(200)
-  async toggle(@Param('school') raw: string, @Param('user') rawUser: string) {
-    const school = await this.sup.findSchool(raw);
+  async toggle(
+    @CurrentUser() user: users,
+    @Param('school') raw: string,
+    @Param('user') rawUser: string,
+  ) {
+    const school = await this.sup.findSchool(raw, user);
     assertNotDirect(school, NO_ADMIN);
     const u = await this.admins.toggle(await this.admins.find(school, rawUser));
     return ok({ status: u.status }, 'School Admin status toggled.');

@@ -17,7 +17,7 @@ import { dirtyFields, toModel } from '../common/http/eloquent';
 import { modelNotFound, routeId } from '../common/http/laravel';
 import { laravelValidate } from '../common/http/laravel-validator';
 import { pageFrom, pageMeta } from '../common/http/paginate';
-import { Role } from '../common/roles';
+import { RoleGroups } from '../common/roles';
 import { DB, type Db } from '../db/db';
 import { myDesc } from '../db/helpers';
 import {
@@ -33,7 +33,7 @@ const TABLES = { demo_requests, contact_messages, newsletter_subscribers };
 
 /** Port of App\Http\Controllers\Cms\LeadController: demo requests, contact messages, newsletter. */
 @Controller('cms')
-@Roles(Role.SuperAdmin, Role.WebAdmin)
+@Roles(...RoleGroups.leadsRead)
 export class CmsLeadsController {
   constructor(@Inject(DB) private readonly db: Db) {}
 
@@ -101,6 +101,7 @@ export class CmsLeadsController {
     );
   }
 
+  @Roles(...RoleGroups.leadsWrite)
   @Patch('demos/:demo')
   async demoStatus(@Param('demo') raw: string, @Body() body: unknown) {
     const demo = await this.find<{ status: string }>(
@@ -115,6 +116,7 @@ export class CmsLeadsController {
     return ok(null, 'Demo request updated.');
   }
 
+  @Roles(...RoleGroups.leadsWrite)
   @Delete('demos/:demo')
   async demoDestroy(@Param('demo') raw: string) {
     const demo = await this.find('demo_requests', 'DemoRequest', raw);
@@ -195,6 +197,7 @@ export class CmsLeadsController {
     );
   }
 
+  @Roles(...RoleGroups.leadsWrite)
   @Patch('contacts/:message')
   async contactStatus(@Param('message') raw: string, @Body() body: unknown) {
     const message = await this.find<{ status: string }>(
@@ -209,6 +212,7 @@ export class CmsLeadsController {
     return ok(null, 'Message status updated.');
   }
 
+  @Roles(...RoleGroups.leadsWrite)
   @Delete('contacts/:message')
   async contactDestroy(@Param('message') raw: string) {
     const message = await this.find('contact_messages', 'ContactMessage', raw);
@@ -269,6 +273,7 @@ export class CmsLeadsController {
     );
   }
 
+  @Roles(...RoleGroups.leadsWrite)
   @Delete('subscribers/:subscriber')
   async subscriberDestroy(@Param('subscriber') raw: string) {
     const s = await this.find(

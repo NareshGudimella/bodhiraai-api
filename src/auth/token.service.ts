@@ -42,7 +42,13 @@ const sha256 = (v: string) => createHash('sha256').update(v).digest('hex');
 export class TokenService {
   constructor(@Inject(DB) private readonly db: Db) {}
 
-  async issue(user: users, name: string, abilities: string[]): Promise<string> {
+  /** `ttlMs` (not in legacy): a shorter absolute lifetime, e.g. for an impersonation token. */
+  async issue(
+    user: users,
+    name: string,
+    abilities: string[],
+    ttlMs?: number,
+  ): Promise<string> {
     const bytes = randomBytes(40);
     const secret = Array.from(bytes, (b) => ALPHANUM[b % ALPHANUM.length]).join(
       '',
@@ -51,7 +57,8 @@ export class TokenService {
     // security: not in legacy: tokens expire (web 30 days, other devices 1 year absolute).
     const expires = new Date(
       now.getTime() +
-        (isWebDevice(name) ? WEB_TOKEN_TTL_MS : MOBILE_ABSOLUTE_TTL_MS),
+        (ttlMs ??
+          (isWebDevice(name) ? WEB_TOKEN_TTL_MS : MOBILE_ABSOLUTE_TTL_MS)),
     );
     const [row] = await this.db
       .insert(personal_access_tokens)

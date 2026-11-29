@@ -17,7 +17,7 @@ loadEnv();
 import { createInterface } from 'node:readline';
 import { eq } from 'drizzle-orm';
 import { hashPassword } from '../auth/password';
-import { Role } from '../common/roles';
+import { Role, STAFF_ROLES } from '../common/roles';
 import { createDb, type Db } from './db';
 import { users } from './schema';
 
@@ -71,8 +71,17 @@ function readPassword(): Promise<string> {
 
 export async function createSuperAdmin(
   db: Db,
-  input: { email: string; name: string; password: string },
+  input: { email: string; name: string; password: string; role?: string },
 ) {
+  // not in legacy: `--role` creates platform staff instead (content_manager, cms_manager, sales, accounts, seo).
+  const role = input.role ?? Role.SuperAdmin;
+  if (
+    role !== (Role.SuperAdmin as string) &&
+    !(STAFF_ROLES as readonly string[]).includes(role)
+  )
+    throw new Error(
+      `--role must be one of: ${[Role.SuperAdmin, ...STAFF_ROLES].join(', ')}`,
+    );
   const email = input.email.trim();
   const name = input.name.trim();
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))
@@ -90,7 +99,7 @@ export async function createSuperAdmin(
       name,
       email,
       password: await hashPassword(input.password),
-      role: Role.SuperAdmin,
+      role,
       status: 'active',
       school_id: null,
       created_at: now,
@@ -104,7 +113,7 @@ async function main() {
   const args = parseArgs(process.argv.slice(2));
   if (!args.email || !args.name)
     throw new Error(
-      'Usage: npm run user:create-super-admin -- --email <email> --name "<name>"',
+      'Usage: npm run user:create-super-admin -- --email <email> --name "<name>" [--role content_manager|cms_manager|sales|accounts|seo]',
     );
   const password = await readPassword();
   const db = createDb();
@@ -113,8 +122,11 @@ async function main() {
       email: args.email,
       name: args.name,
       password,
+      role: args.role,
     });
-    console.log(`Created super admin #${id} (${args.email.trim()}).`);
+    console.log(
+      `Created ${args.role ?? 'super admin'} #${id} (${args.email.trim()}).`,
+    );
   } finally {
     await db.$client.end();
   }

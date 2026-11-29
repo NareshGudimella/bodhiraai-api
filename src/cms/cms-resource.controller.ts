@@ -26,7 +26,7 @@ import {
   toStr,
 } from '../common/http/laravel';
 import type { Rules } from '../common/http/laravel-validator';
-import { Role } from '../common/roles';
+import { RoleGroups } from '../common/roles';
 import { DB, type Db } from '../db/db';
 import { columnNamed, tableNamed } from '../db/helpers';
 import type { users } from '../db/types';
@@ -51,7 +51,7 @@ export type MulterFile = IncomingFile & { fieldname: string };
  */
 function resourceController(slug: string, def: ResourceDef): Type<unknown> {
   @Controller(`cms/${slug}`)
-  @Roles(Role.SuperAdmin, Role.WebAdmin)
+  @Roles(...RoleGroups.cmsContent)
   class CmsResourceController {
     constructor(
       @Inject(DB) readonly db: Db,

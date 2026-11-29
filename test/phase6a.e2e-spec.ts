@@ -46,8 +46,9 @@ describe('CMS (e2e)', () => {
         .issue(user, 'e2e', [`role:${role}`]);
     };
     await issue('super', 'super@bodhira.test', 'super_admin');
-    await issue('web', 'webadmin@bodhira.com', 'web_admin');
-    await issue('content', 'cms@bodhira.com', 'content_manager');
+    await issue('web', 'super@bodhira.test', 'super_admin');
+    // 2026-11-29: the Web Studio belongs to the CMS Manager (the Content Manager is courses only).
+    await issue('content', 'webstudio@bodhira.test', 'cms_manager');
     await issue('admin', 'admin@bodhira.test', 'admin');
   });
 
@@ -60,7 +61,7 @@ describe('CMS (e2e)', () => {
     await app.close();
   });
 
-  it('opens the studio to super and web admins only', async () => {
+  it('opens the studio to super and CMS managers (leads for super only)', async () => {
     const { body } = await get('web', '/cms').expect(200);
     expect(body.data.stats.map((s: { label: string }) => s.label)).toEqual([
       'Published pages',
@@ -69,7 +70,17 @@ describe('CMS (e2e)', () => {
       'Subscribers',
     ]);
     await get('super', '/cms/settings').expect(200);
-    await get('content', '/cms').expect(403);
+    // cms_manager has the studio but never the lead counts or lists.
+    const cm = await get('content', '/cms').expect(200);
+    expect(cm.body.data.stats.map((s: { label: string }) => s.label)).toEqual([
+      'Published pages',
+      'Blog posts',
+    ]);
+    expect(cm.body.data.recent_messages).toEqual([]);
+    await get('content', '/cms/demos').expect(403);
+    await get('content', '/cms/contacts').expect(403);
+    await get('content', '/cms/subscribers').expect(403);
+    await get('content', '/cms/settings').expect(200);
     await get('admin', '/cms/pages').expect(403);
     await get(null, '/cms').expect(401);
   });

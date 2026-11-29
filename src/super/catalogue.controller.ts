@@ -11,25 +11,30 @@ import {
   Post,
   Query,
 } from '@nestjs/common';
-import { insertWithSlug, SLUG_WORD } from '../common/slug';
-import { and, count, eq, isNull } from 'drizzle-orm';
+import { insertWithSlug, SLUG_WORD, uniqueViolation } from '../common/slug';
+import { and, count, eq, isNull, sql } from 'drizzle-orm';
 import { Roles } from '../common/decorators/auth.decorators';
-import { ApiException } from '../common/http/api.exception';
+import { ApiException, ValidationFailed } from '../common/http/api.exception';
+import { CurrentUser } from '../common/decorators/auth.decorators';
+import { Client, type ClientInfo } from '../common/decorators/client.decorator';
+import { AuditService } from '../cms/audit.service';
 import { ok } from '../common/http/api-response';
 import { dirtyFields, phpBool, toModel } from '../common/http/eloquent';
 import {
   forbidden,
+  iso8601,
   modelNotFound,
   phpJsonEncode,
   routeId,
 } from '../common/http/laravel';
 import { laravelValidate } from '../common/http/laravel-validator';
 import { pageFrom, pageMeta } from '../common/http/paginate';
-import { Role } from '../common/roles';
+import { RoleGroups } from '../common/roles';
 import { ContentService } from '../content/content.service';
 import { DB, type Db } from '../db/db';
 import { asc, countOf, myDesc } from '../db/helpers';
 import {
+  boards as boardsTable,
   chapters,
   plans as plansTable,
   school_syllabus,
@@ -37,10 +42,35 @@ import {
   subjects,
   syllabi as syllabiTable,
 } from '../db/schema';
-import type { plans, syllabi } from '../db/types';
+import type { boards, plans, syllabi, users } from '../db/types';
 import { strRandom, strSlug } from '../storage/laravel-str';
 
 type Data = Record<string, unknown>;
+
+// Not in legacy (2026-11-28): boards, classes 1-12, optional academic year and term.
+const BOARD_TYPES = ['national', 'state', 'international', 'other'];
+const GRADES = Array.from({ length: 12 }, (_, i) => String(i + 1));
+const BOARD_MODEL = 'App\\Models\\Board';
+
+export const boardResource = (b: boards) => ({
+  id: b.id,
+  code: b.code,
+  name: b.name,
+  type: b.type,
+  state: b.state,
+  sort_order: b.sort_order,
+  is_active: b.is_active,
+  created_at: iso8601(b.created_at),
+  updated_at: iso8601(b.updated_at),
+});
+
+/** "2025-26": the second part is the year after the first. */
+const validYear = (y: string) =>
+  (Number(y.slice(0, 4)) + 1) % 100 === Number(y.slice(5));
+
+/** Short label of a board in a default syllabus name: its code, or the name of a state or custom board. */
+const boardLabel = (b: boards) =>
+  b.type === 'state' || b.type === 'other' ? b.name : b.code;
 
 const ENQUIRY_STATUSES = ['new', 'contacted', 'enrolled', 'closed'];
 const int = (v: unknown) => Math.trunc(Number(v ?? 0)) || 0;
@@ -51,12 +81,122 @@ const int = (v: unknown) => Math.trunc(Number(v ?? 0)) || 0;
  * (Web\PlanController) and student enquiries (Web\SuperAdminController).
  */
 @Controller('super')
-@Roles(Role.SuperAdmin)
+@Roles(...RoleGroups.content)
 export class CatalogueController {
   constructor(
     @Inject(DB) private readonly db: Db,
     private readonly content: ContentService,
+    private readonly audit: AuditService,
   ) {}
+
+  private async board(raw: string) {
+    const id = routeId(raw, 'Board');
+    const b = await this.db.query.boards.findFirst({
+      where: eq(boardsTable.id, id),
+    });
+    if (!b) throw modelNotFound('Board', id);
+    return b;
+  }
+
+  private boardRules(create: boolean) {
+    return {
+      ...(create
+        ? {
+            code: [
+              'required',
+              'string',
+              'max:30',
+              'regex:/^[A-Za-z0-9_]+$/',
+              'unique:boards,code',
+            ],
+          }
+        : {}),
+      // A PATCH may send just the fields it changes (blank = keep).
+      name: [create ? 'required' : 'nullable', 'string', 'max:120'],
+      type: [create ? 'required' : 'nullable', `in:${BOARD_TYPES.join(',')}`],
+      state: ['nullable', 'string', 'max:60'],
+      sort_order: ['nullable', 'integer', 'min:0', 'max:9999'],
+      is_active: ['nullable', 'boolean'],
+    };
+  }
+
+  @Get('boards')
+  async boards() {
+    const rows = await this.db.query.boards.findMany({
+      orderBy: [
+        asc(boardsTable.sort_order),
+        asc(boardsTable.name),
+        asc(boardsTable.id),
+      ],
+    });
+    return ok(rows.map(boardResource));
+  }
+
+  @Post('boards')
+  async boardStore(
+    @Body() body: unknown,
+    @CurrentUser() actor: users,
+    @Client() client: ClientInfo,
+  ) {
+    const data = await laravelValidate(this.db, body, this.boardRules(true));
+    const now = new Date();
+    const [b] = await this.db
+      .insert(boardsTable)
+      .values({
+        code: (data.code as string).toUpperCase(),
+        name: data.name as string,
+        type: data.type as string,
+        state: (data.state as string | null) ?? null,
+        sort_order: int(data.sort_order),
+        is_active:
+          data.is_active === null ? true : phpBool(data.is_active ?? true),
+        created_at: now,
+        updated_at: now,
+      })
+      .returning();
+    await this.audit.log(
+      actor,
+      client,
+      'board.created',
+      { type: BOARD_MODEL, id: b.id },
+      { code: b.code },
+    );
+    return ok(boardResource(b), `Board '${b.name}' created.`);
+  }
+
+  /** The code is fixed once created (syllabi point at it), so it is not accepted here. */
+  @Patch('boards/:board')
+  async boardUpdate(
+    @Param('board') raw: string,
+    @Body() body: unknown,
+    @CurrentUser() actor: users,
+    @Client() client: ClientInfo,
+  ) {
+    const b = await this.board(raw);
+    const data = await laravelValidate(this.db, body, this.boardRules(false));
+    const set: Data = {};
+    for (const k of ['name', 'type']) if (data[k] != null) set[k] = data[k];
+    if ('state' in data) set.state = data.state;
+    if ('sort_order' in data) set.sort_order = int(data.sort_order);
+    if ('is_active' in data && data.is_active !== null)
+      set.is_active = phpBool(data.is_active);
+    const fields = dirtyFields(b, set);
+    if (Object.keys(fields).length) {
+      await this.db
+        .update(boardsTable)
+        .set({ ...fields, updated_at: new Date() })
+        .where(eq(boardsTable.id, b.id));
+      await this.audit.log(
+        actor,
+        client,
+        'board.updated',
+        { type: BOARD_MODEL, id: b.id },
+        fields,
+      );
+    }
+    const fresh = await this.board(raw);
+    return ok(boardResource(fresh), 'Board updated.');
+  }
 
   private async syllabus(raw: string) {
     const id = routeId(raw, 'Syllabus');
@@ -80,30 +220,44 @@ export class CatalogueController {
     return subject;
   }
 
-  /** SyllabusController::validateSyllabus: board + grade unique together. */
-  private validateSyllabus(body: unknown, ignore?: bigint) {
-    const board = (body as Data | null)?.board;
-    const where = `board,${typeof board === 'string' ? board : 'NULL'}`;
-    return laravelValidate(this.db, body, {
-      board: ['required', 'string', 'max:30'],
-      grade: [
-        'required',
-        'string',
-        'max:10',
-        `unique:syllabi,grade,${ignore ?? 'NULL'},id,${where}`,
-      ],
-      name: ['required', 'string', 'max:120'],
+  /**
+   * SyllabusController::validateSyllabus. Not in legacy: the board must be an active board, grade 1-12,
+   * optional academic year and term; the name defaults from them. Uniqueness is the database's
+   * (board, grade, year, term) index, see `saveSyllabus`.
+   */
+  private async validateSyllabus(body: unknown, current?: syllabi) {
+    const data = await laravelValidate(this.db, body, {
+      board: ['required', 'string', 'max:30', 'exists:boards,code'],
+      grade: ['required', `in:${GRADES.join(',')}`],
+      academic_year: ['nullable', 'string', 'regex:/^\\d{4}-\\d{2}$/'],
+      term: ['nullable', 'string', 'max:40'],
+      name: ['nullable', 'string', 'max:120'],
       description: ['nullable', 'string', `max:${DESCRIPTION_MAX}`],
       sort_order: ['nullable', 'integer', 'min:0', 'max:9999'],
       is_active: ['nullable', 'boolean'],
     });
+    const year = data.academic_year as string | null | undefined;
+    if (year && !validYear(year))
+      throw ValidationFailed.field(
+        'academic_year',
+        'The academic year must be two consecutive years, like 2025-26.',
+      );
+    const board = await this.db.query.boards.findFirst({
+      where: eq(boardsTable.code, data.board as string),
+    });
+    // A board switched off later does not block editing the syllabi already on it.
+    if (!board || (!board.is_active && board.code !== current?.board))
+      throw ValidationFailed.field('board', 'The selected board is invalid.');
+    return { data, board };
   }
 
   /** Validated syllabus attributes (present keys only, like fill()). */
   private syllabusFields(data: Data) {
     const out: Data = {};
-    for (const k of ['board', 'grade', 'name', 'description'])
+    for (const k of ['board', 'grade', 'description'])
       if (k in data) out[k] = data[k];
+    for (const k of ['academic_year', 'term'])
+      if (k in data) out[k] = data[k] ?? null;
     // A blank sort_order or is_active becomes NULL, which the NOT NULL column
     // rejects (a 500 in legacy too).
     if ('sort_order' in data)
@@ -129,32 +283,75 @@ export class CatalogueController {
         schools_count: countOf(school_syllabus, 'syllabus_id', t.id).as(
           'schools_count',
         ),
+        // Not in legacy (2026-11-29): the platform library's own subjects (no school); subjects_count also counts institution copies.
+        library_subjects_count: countOf(
+          subjects,
+          'syllabus_id',
+          t.id,
+          (c) => sql`${c('school_id')} is null`,
+        ).as('library_subjects_count'),
       }),
     });
     return ok(
-      rows.map(({ subjects_count, schools_count, ...s }) =>
-        toModel('syllabi', s, { subjects_count, schools_count }),
+      rows.map(
+        ({ subjects_count, schools_count, library_subjects_count, ...s }) =>
+          toModel('syllabi', s, {
+            subjects_count,
+            schools_count,
+            library_subjects_count,
+          }),
       ),
     );
   }
 
+  /** "CBSE · Class 10 · 2025-26 · Semester 1" (not in legacy). */
+  private defaultName(b: boards, d: Data) {
+    return [
+      boardLabel(b),
+      `Class ${d.grade as string}`,
+      d.academic_year,
+      d.term,
+    ]
+      .filter(Boolean)
+      .join(' · ')
+      .slice(0, 120);
+  }
+
+  /** A duplicate (board, class, year, term) is a 422, not a 500. */
+  private duplicate(e: unknown): never {
+    if (uniqueViolation(e) === 'syllabi_board_grade_year_term_unique')
+      throw ValidationFailed.field('grade', 'This syllabus already exists.');
+    throw e;
+  }
+
   @Post('syllabi')
   async syllabusStore(@Body() body: unknown) {
-    const data = await this.validateSyllabus(body);
-    const board = data.board as string;
+    const { data, board } = await this.validateSyllabus(body);
+    const fields = this.syllabusFields(data);
+    const name = (data.name as string | null) || this.defaultName(board, data);
     const now = new Date();
-    const [s] = await this.db
-      .insert(syllabiTable)
-      .values({
-        ...(this.syllabusFields(data) as Pick<
-          syllabi,
-          'board' | 'grade' | 'name'
-        >),
-        slug: `${board.replace(/_/g, '-').toLowerCase()}-grade-${data.grade as string}`,
-        created_at: now,
-        updated_at: now,
-      })
-      .returning();
+    const s = await insertWithSlug(
+      this.db,
+      syllabiTable,
+      syllabiTable.slug,
+      [data.board, 'grade', data.grade, data.academic_year, data.term]
+        .filter(Boolean)
+        .join(' '),
+      SLUG_WORD.syllabus,
+      async (slug) => {
+        const [row] = await this.db
+          .insert(syllabiTable)
+          .values({
+            ...(fields as Pick<syllabi, 'board' | 'grade'>),
+            name,
+            slug,
+            created_at: now,
+            updated_at: now,
+          })
+          .returning();
+        return row;
+      },
+    ).catch((e: unknown) => this.duplicate(e));
     return ok({ id: s.id, slug: s.slug }, `Syllabus '${s.name}' created.`);
   }
 
@@ -181,13 +378,18 @@ export class CatalogueController {
   @Patch('syllabi/:syllabus')
   async syllabusUpdate(@Param('syllabus') raw: string, @Body() body: unknown) {
     const s = await this.syllabus(raw);
-    const data = await this.validateSyllabus(body, s.id);
-    const fields = dirtyFields(s, this.syllabusFields(data));
+    const { data } = await this.validateSyllabus(body, s);
+    // A blank name keeps the stored one (create fills it in).
+    const set = this.syllabusFields(data);
+    if (!data.name) delete set.name;
+    else set.name = data.name;
+    const fields = dirtyFields(s, set);
     if (Object.keys(fields).length) {
       await this.db
         .update(syllabiTable)
         .set({ ...fields, updated_at: new Date() })
-        .where(eq(syllabiTable.id, s.id));
+        .where(eq(syllabiTable.id, s.id))
+        .catch((e: unknown) => this.duplicate(e));
     }
     return ok({ id: s.id, slug: s.slug }, 'Syllabus updated.');
   }
@@ -210,11 +412,12 @@ export class CatalogueController {
     });
     const name = data.name as string;
     const now = new Date();
+    // Not in legacy (2026-11-29): "<board> class <grade> <name>", as the 0017 trigger does for other inserts.
     const [subject] = await insertWithSlug(
       this.db,
       subjects,
       subjects.url_slug,
-      name,
+      `${s.board} class ${s.grade} ${name}`,
       SLUG_WORD.subject,
       (url_slug) =>
         this.db
@@ -283,7 +486,10 @@ export class CatalogueController {
       description: ['nullable', 'string', `max:${DESCRIPTION_MAX}`],
     });
     const c = await this.content.createChapter(subject, data);
-    return ok({ id: c.id, url_slug: c.url_slug }, 'Chapter added.');
+    return ok(
+      { id: c.id, url_slug: c.url_slug, publish_blocked: c.missing },
+      'Chapter added as a draft. It will be published once it has a description and a published lesson.',
+    );
   }
 
   // ── Plans ──
@@ -345,6 +551,7 @@ export class CatalogueController {
     };
   }
 
+  @Roles(...RoleGroups.billing)
   @Get('plans')
   async plans() {
     const rows = await this.db.query.plans.findMany({
@@ -358,11 +565,13 @@ export class CatalogueController {
     return ok(rows.map((p) => toModel('plans', p)));
   }
 
+  @Roles(...RoleGroups.billing)
   @Get('plans/:plan')
   async planShow(@Param('plan') raw: string) {
     return ok(toModel('plans', await this.plan(raw)));
   }
 
+  @Roles(...RoleGroups.billing)
   @Post('plans')
   async planStore(@Body() body: unknown) {
     const data = await this.validatePlan(body);
@@ -383,6 +592,7 @@ export class CatalogueController {
     return ok({ id: p.id, slug: p.slug }, 'Plan created.');
   }
 
+  @Roles(...RoleGroups.billing)
   @Patch('plans/:plan')
   async planUpdate(@Param('plan') raw: string, @Body() body: unknown) {
     const plan = await this.plan(raw);
@@ -397,6 +607,7 @@ export class CatalogueController {
     return ok({ id: plan.id, slug: plan.slug }, 'Plan updated.');
   }
 
+  @Roles(...RoleGroups.billing)
   @Delete('plans/:plan')
   async planDestroy(@Param('plan') raw: string) {
     const plan = await this.plan(raw);
@@ -404,6 +615,7 @@ export class CatalogueController {
     return ok(null, 'Plan deleted.');
   }
 
+  @Roles(...RoleGroups.billing)
   @Post('plans/:plan/toggle')
   @HttpCode(200)
   async planToggle(@Param('plan') raw: string) {
@@ -421,6 +633,7 @@ export class CatalogueController {
 
   // ── Student enquiries ──
 
+  @Roles(...RoleGroups.leadsRead)
   @Get('enquiries')
   async enquiries(@Query() query: Record<string, unknown>) {
     // `$request->string('status')->toString() ?: null`: no validation.
@@ -459,6 +672,7 @@ export class CatalogueController {
     );
   }
 
+  @Roles(...RoleGroups.leadsWrite)
   @Patch('enquiries/:enquiry')
   async enquiryStatus(@Param('enquiry') raw: string, @Body() body: unknown) {
     const id = routeId(raw, 'StudentEnquiry');

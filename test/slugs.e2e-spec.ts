@@ -126,7 +126,7 @@ describe('Slugs and public ids (e2e)', () => {
       ['parent2', 'parent', school.id],
       ['admin', 'admin', school.id],
       ['super', 'super_admin', null],
-      ['web', 'web_admin', null],
+      ['web', 'super_admin', null],
     ] as const) {
       const [user] = await db
         .insert(users)
@@ -381,7 +381,8 @@ describe('Slugs and public ids (e2e)', () => {
   // ── Slugs and public ids exist (backfill / insert fallback) ──
 
   it('gives every new row a slug or a public id', () => {
-    expect(e.subject.url_slug).toBe(`physics-${tag}`);
+    // subjects: "<institution or board> class <grade> <name>" (0017); this one has no class
+    expect(e.subject.url_slug).toBe(`slugs-${tag}-physics-${tag}`);
     expect(e.chapter.url_slug).toBe(`motion-${tag}`);
     expect(e.lesson.url_slug).toBe(`speed-${tag}`);
     expect(e.klass.slug).toBe(`class-7-s${tag}`);
@@ -690,10 +691,15 @@ describe('Slugs and public ids (e2e)', () => {
     expect(a2.slug).toBe(`dup-${tag}-2`);
 
     // Admin classes.
-    const mk = (n: string) =>
-      create('admin', '/admin/classes', { grade: '5', section: `${n}${tag}` });
-    expect((await mk('x')).slug).toBe(`class-5-x${tag}`);
-    expect((await mk('x')).slug).toBe(`class-5-x${tag}-2`);
+    // Same grade and section in two academic years: two classes, one slug name.
+    const mk = (n: string, year: string) =>
+      create('admin', '/admin/classes', {
+        grade: '5',
+        section: `${n}${tag}`,
+        academic_year: year,
+      });
+    expect((await mk('x', '2025-26')).slug).toBe(`class-5-x${tag}`);
+    expect((await mk('x', '2026-27')).slug).toBe(`class-5-x${tag}-2`);
 
     // Super admin: plans, syllabus subjects.
     const plan = (key: string) =>
@@ -715,8 +721,8 @@ describe('Slugs and public ids (e2e)', () => {
       });
     const s1 = await subj();
     const s2 = await subj();
-    expect(s1.url_slug).toBe(`dup-subject-${tag}`);
-    expect(s2.url_slug).toBe(`dup-subject-${tag}-2`);
+    expect(s1.url_slug).toBe(`b${tag}-class-7-dup-subject-${tag}`);
+    expect(s2.url_slug).toBe(`b${tag}-class-7-dup-subject-${tag}-2`);
     subjectIds.push(s1.id, s2.id);
 
     // Content: chapters, lessons, quizzes; an all-digit title gets the entity word.

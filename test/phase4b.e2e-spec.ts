@@ -106,6 +106,33 @@ describe('Content, catalogue and school web features (e2e)', () => {
     expect(Array.isArray(q.correct_answer)).toBe(true);
   });
 
+  it('lists every quiz with results for ?scope=all (not in legacy)', async () => {
+    const own = await get('super', '/content/quizzes').expect(200);
+    const all = await get('super', '/content/quizzes?scope=all').expect(200);
+    expect(all.body.data.quizzes.length).toBeGreaterThanOrEqual(
+      own.body.data.quizzes.length,
+    );
+    const q = all.body.data.quizzes[0];
+    expect(q).toEqual(
+      expect.objectContaining({
+        attempts_count: expect.any(Number),
+        students_count: expect.any(Number),
+        questions_count: expect.any(Number),
+      }),
+    );
+    expect(q).toHaveProperty('avg_percent');
+    expect(q).toHaveProperty('pass_percent');
+    expect(q).toHaveProperty('author');
+    // a teacher keeps only their own quizzes
+    const t = await get('teacher', '/content/quizzes?scope=all');
+    if (t.status === 200)
+      expect(
+        t.body.data.quizzes.every(
+          (x: { author: { mine: boolean } | null }) => x.author?.mine,
+        ),
+      ).toBe(true);
+  });
+
   it('checks board + grade together for a new syllabus', async () => {
     const list = await get('super', '/super/syllabi').expect(200);
     const { board, grade } = list.body.data[0];
@@ -115,7 +142,7 @@ describe('Content, catalogue and school web features (e2e)', () => {
       name: 'Clash',
     }).expect(422);
     expect(body.errors).toEqual({
-      grade: ['The grade has already been taken.'],
+      grade: ['This syllabus already exists.'], // not in legacy: unique on board, class, year and term
     });
   });
 

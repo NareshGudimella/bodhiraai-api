@@ -22,7 +22,7 @@ import { ok } from '../common/http/api-response';
 import { dirtyFields, toModel } from '../common/http/eloquent';
 import { modelNotFound, parseLaravelDate, toStr } from '../common/http/laravel';
 import { pageFrom, pageMeta } from '../common/http/paginate';
-import { Role } from '../common/roles';
+import { RoleGroups } from '../common/roles';
 import { DB, type Db } from '../db/db';
 import { myDesc } from '../db/helpers';
 import {
@@ -55,7 +55,7 @@ const bool = (v: unknown) =>
 
 /** Port of App\Http\Controllers\Cms\PostController. Posts bind by slug. */
 @Controller('cms/posts')
-@Roles(Role.SuperAdmin, Role.WebAdmin)
+@Roles(...RoleGroups.cmsContent)
 export class CmsPostsController {
   constructor(
     @Inject(DB) private readonly db: Db,

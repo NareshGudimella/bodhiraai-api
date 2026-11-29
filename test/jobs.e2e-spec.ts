@@ -336,8 +336,14 @@ describe('Background jobs with Redis (e2e)', () => {
         .set(bearer(t.super))
         .field('title', 'Queued video')
         .field('type', 'video')
+        .field('thumbnail', 'https://example.com/queued.jpg')
+        .field('is_published', '1')
         .attach('content_file', clip, 'clip.mp4')
         .expect(201);
+      // not in legacy (2026-11-29): not publishable while processing; it waits as a draft.
+      expect(created.body.data.publish_blocked).toEqual([
+        'Wait for the video to finish processing',
+      ]);
       const id = BigInt(created.body.data.id as number);
       const row = await lessonRow(id);
       expect(row.video_status).toBe('processing');
@@ -355,22 +361,13 @@ describe('Background jobs with Redis (e2e)', () => {
       expect(show.body.data.lesson.playback).toBe('processing');
       expect(show.body.data.lesson.content_url).toBeNull();
       expect(show.body.data.lesson).not.toHaveProperty('video_upload_key');
-      const student = await http()
+      expect(show.body.data.lesson.is_published).toBe(false);
+      expect(show.body.data.lesson.publish_when_ready).toBe(true);
+      // Students don’t see a draft (before these rules: visible, 409 "processing" to play).
+      await http()
         .get(`/api/v1/student/lessons/${id}`)
         .set(bearer(t.student))
-        .expect(200);
-      expect(student.body.data.lesson.playback).toBe('processing');
-      const play = await http()
-        .get(`/api/v1/lessons/${id}/playback`)
-        .set(bearer(t.student))
-        .expect(409);
-      expect(play.body).toEqual({
-        success: false,
-        message:
-          'This video is still processing. Please try again in a few minutes.',
-        code: 'video_processing',
-        error: 'video_processing',
-      });
+        .expect(404);
     });
 
     it('reports the queue in the deep /health', async () => {
@@ -435,6 +432,9 @@ describe('Background jobs with Redis (e2e)', () => {
       );
       expect(row.video_hls_key).toMatch(/^v1:/);
       expect(row.video_upload_key).toBeNull();
+      // not in legacy (2026-11-29): the waiting lesson published itself once processed.
+      expect(row.is_published).toBe(true);
+      expect(row.publish_when_ready).toBe(false);
       expect(existsSync(join(privateDir, pending.uploadKey!))).toBe(false);
       for (const f of ['master.m3u8', '360p.m3u8'])
         expect(existsSync(join(privateDir, row.video_hls_path!, f))).toBe(true);
@@ -478,12 +478,11 @@ describe('Background jobs with Redis (e2e)', () => {
           .expect(200);
         expect(show.body.data.lesson.playback).toBeNull();
         expect(show.body.data.lesson.video_status).toBe('failed');
-        const play = await http()
-          .get(`/api/v1/lessons/${id}/playback`)
-          .set(bearer(t.student))
-          .expect(409);
-        expect(play.body.code).toBe('video_failed');
-        expect(play.body.error).toBe('video_failed');
+        // not in legacy (2026-11-29): a failed video keeps the lesson a draft, with the fix to make.
+        expect(show.body.data.lesson.is_published).toBe(false);
+        expect(show.body.data.lesson.readiness).toContain(
+          'Upload the video again (processing failed)',
+        );
       }
     });
 

@@ -8,7 +8,7 @@ import {
   Post,
   Query,
 } from '@nestjs/common';
-import { and, asc, eq, isNull } from 'drizzle-orm';
+import { and, asc, count, countDistinct, eq, isNull } from 'drizzle-orm';
 import { CurrentUser, Roles } from '../common/decorators/auth.decorators';
 import { ApiException, ValidationFailed } from '../common/http/api.exception';
 import { ok } from '../common/http/api-response';
@@ -21,10 +21,10 @@ import {
 } from '../common/http/laravel';
 import { laravelValidate } from '../common/http/laravel-validator';
 import { pageFrom, pageMeta } from '../common/http/paginate';
-import { Role } from '../common/roles';
+import { Role, RoleGroups } from '../common/roles';
 import { DB, type Db } from '../db/db';
 import { assertNotDirect } from '../common/direct-school';
-import { myDesc } from '../db/helpers';
+import { myDesc, mySum } from '../db/helpers';
 import {
   payments as paymentsTable,
   schools as schoolsTable,
@@ -151,19 +151,66 @@ export class SchoolBillingController {
   }
 
   /** BillingController::superIndex: every payment, newest first, 30 a page. */
-  @Roles(Role.SuperAdmin)
+  @Roles(...RoleGroups.billing)
   @Get('super/billing')
-  async superIndex(@Query('page') rawPage: unknown) {
+  async superIndex(
+    @Query('page') rawPage: unknown,
+    @Query('school_id') rawSchool?: unknown,
+    @Query('status') rawStatus?: unknown,
+  ) {
     const page = pageFrom(rawPage);
-    const [total, rows] = await Promise.all([
-      this.db.$count(paymentsTable),
-      this.db.query.payments.findMany({
-        orderBy: [myDesc(paymentsTable.created_at), asc(paymentsTable.id)],
-        offset: (page - 1) * 30,
-        limit: 30,
-        with: { schools: true },
-      }),
-    ]);
+    // Not in legacy (2026-11-29): `?school_id=` for an institution's own payments (its page). Non-numeric is ignored.
+    const school =
+      typeof rawSchool === 'string' && /^\d+$/.test(rawSchool)
+        ? BigInt(rawSchool)
+        : null;
+    const scope = school ? eq(paymentsTable.school_id, school) : undefined;
+    // Not in legacy (2026-11-29): `?status=` (the page's status tabs). Anything else is ignored.
+    const status =
+      typeof rawStatus === 'string' && /^[a-z_]{1,30}$/.test(rawStatus)
+        ? rawStatus
+        : null;
+    const where = and(
+      scope,
+      status ? eq(paymentsTable.status, status) : undefined,
+    );
+    const group = (
+      k: typeof paymentsTable.status | typeof paymentsTable.gateway,
+    ) =>
+      this.db
+        .select({
+          k,
+          count: count(),
+          amount_paise: mySum(paymentsTable.amount_paise),
+        })
+        .from(paymentsTable)
+        .where(scope)
+        .groupBy(k);
+    const [total, rows, byStatus, byGateway, [{ schools }]] = await Promise.all(
+      [
+        this.db.$count(paymentsTable, where),
+        this.db.query.payments.findMany({
+          where,
+          orderBy: [myDesc(paymentsTable.created_at), asc(paymentsTable.id)],
+          offset: (page - 1) * 30,
+          limit: 30,
+          with: { schools: true },
+        }),
+        group(paymentsTable.status),
+        group(paymentsTable.gateway),
+        this.db
+          .select({ schools: countDistinct(paymentsTable.school_id) })
+          .from(paymentsTable)
+          .where(scope),
+      ],
+    );
+    const byKey = (g: Awaited<ReturnType<typeof group>>) =>
+      Object.fromEntries(
+        g.map((r) => [
+          r.k,
+          { count: r.count, amount_paise: r.amount_paise ?? 0 },
+        ]),
+      );
     return ok(
       rows.map(({ schools: school, ...p }) =>
         toModel('payments', p, {
@@ -172,12 +219,20 @@ export class SchoolBillingController {
         }),
       ),
       null,
-      pageMeta(page, 30, total),
+      {
+        ...pageMeta(page, 30, total),
+        // Not in legacy (2026-11-29): totals for the page's figures (every status; `school_id` applies).
+        summary: {
+          by_status: byKey(byStatus),
+          by_gateway: byKey(byGateway),
+          schools,
+        },
+      },
     );
   }
 
   /** BillingController::manualGrant: mark a school as paid (wire transfer, comp plan). */
-  @Roles(Role.SuperAdmin)
+  @Roles(...RoleGroups.billing)
   @Post('super/billing/schools/:school/grant')
   async manualGrant(
     @CurrentUser() user: users,
@@ -194,6 +249,7 @@ export class SchoolBillingController {
       days: ['required', 'integer', 'min:1', 'max:730'],
       amount_paise: ['required', 'integer', 'min:0', 'max:100000000'],
       note: ['nullable', 'string', 'max:255'],
+      max_branches: ['nullable', 'integer', 'min:1', 'max:1000'], // not in legacy
     });
     const plan = data.plan as string;
     const start = today();
@@ -222,6 +278,9 @@ export class SchoolBillingController {
       plan,
       plan_expires_at: end,
       status: 'active',
+      ...(data.max_branches != null && {
+        max_branches: Math.trunc(Number(data.max_branches)),
+      }),
     });
     if (Object.keys(changed).length) {
       await this.db

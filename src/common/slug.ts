@@ -16,6 +16,7 @@ export const SLUG_WORD = {
   quiz: 'quiz',
   class: 'class',
   plan: 'plan',
+  syllabus: 'syllabus',
   live: 'live-class',
   assignment: 'assignment',
 } as const;
@@ -66,10 +67,21 @@ export function uniqueSlug(
   });
 }
 
-function isUniqueViolation(e: unknown, depth = 0): boolean {
-  const err = e as { code?: string; cause?: unknown } | null;
-  if (err?.code === '23505') return true;
-  return depth < 3 && !!err?.cause && isUniqueViolation(err.cause, depth + 1);
+/** The unique constraint a write violated (Postgres 23505, possibly wrapped by drizzle), or null. */
+export function uniqueViolation(e: unknown, depth = 0): string | null {
+  const err = e as {
+    code?: string;
+    constraint?: string;
+    cause?: unknown;
+  } | null;
+  if (err?.code === '23505') return err.constraint ?? '';
+  return depth < 3 && err?.cause ? uniqueViolation(err.cause, depth + 1) : null;
+}
+
+/** A unique violation on the slug (retry with the next slug), not on another unique rule. */
+function isSlugViolation(e: unknown): boolean {
+  const c = uniqueViolation(e);
+  return c !== null && (c === '' || /slug/i.test(c));
 }
 
 /**
@@ -90,7 +102,7 @@ export async function insertWithSlug<T>(
     try {
       return await insert(slug);
     } catch (e) {
-      if (attempt >= 5 || !isUniqueViolation(e)) throw e;
+      if (attempt >= 5 || !isSlugViolation(e)) throw e;
     }
   }
 }

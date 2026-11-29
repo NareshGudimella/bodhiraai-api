@@ -467,6 +467,21 @@ async function seedSchoolsAndUsers(tx: Tx, password: string) {
   }
   const demo = schoolIds.BDH001;
 
+  // not in legacy: the demo institution has two branches (max_branches 2).
+  await tx
+    .update(s.schools)
+    .set({ max_branches: 2 })
+    .where(eq(s.schools.id, demo));
+  const [mainBranch] = (
+    await tx
+      .insert(s.branches)
+      .values([
+        { school_id: demo, name: 'Main Campus', code: 'MAIN', ...stamps() },
+        { school_id: demo, name: 'North Campus', code: 'NORTH', ...stamps() },
+      ])
+      .returning({ id: s.branches.id })
+  ).map((b) => b.id);
+
   const user = async (v: Partial<typeof s.users.$inferInsert>) => {
     const [row] = await tx
       .insert(s.users)
@@ -502,6 +517,7 @@ async function seedSchoolsAndUsers(tx: Tx, password: string) {
       phone: '+911000000003',
       username: 'anita',
       school_id: demo,
+      branch_id: mainBranch,
       role: Role.Teacher,
       gender: 'female',
     }),
@@ -512,6 +528,7 @@ async function seedSchoolsAndUsers(tx: Tx, password: string) {
       phone: null,
       username: 'bdh001-9-rahul',
       school_id: demo,
+      branch_id: mainBranch,
       role: Role.Student,
       grade: '9',
       gender: 'male',
@@ -523,6 +540,7 @@ async function seedSchoolsAndUsers(tx: Tx, password: string) {
       phone: '+911000000005',
       username: 'suresh',
       school_id: demo,
+      branch_id: mainBranch,
       role: Role.Parent,
     }),
     // not in legacy seeders: Web Studio roles for the demo.
@@ -533,14 +551,50 @@ async function seedSchoolsAndUsers(tx: Tx, password: string) {
       username: 'cms',
       role: Role.ContentManager,
     }),
-    webAdmin: await user({
-      email: 'webadmin@bodhira.test',
-      name: 'Web Admin',
-      phone: '+911000000007',
-      username: 'webadmin',
-      role: Role.WebAdmin,
+    // not in legacy (2026-11-29): the website-only CMS Manager.
+    cmsManager: await user({
+      email: 'webstudio@bodhira.test',
+      name: 'CMS Manager',
+      phone: '+911000000012',
+      username: 'webstudio',
+      role: Role.CmsManager,
+    }),
+    // not in legacy: staff and branch roles (docs/roles-contract.md). Password as every demo user.
+    sales: await user({
+      email: 'sales@bodhira.test',
+      name: 'Sales Executive',
+      phone: '+911000000008',
+      username: 'sales',
+      role: Role.Sales,
+    }),
+    accounts: await user({
+      email: 'accounts@bodhira.test',
+      name: 'Accounts Executive',
+      phone: '+911000000009',
+      username: 'accounts',
+      role: Role.Accounts,
+    }),
+    seo: await user({
+      email: 'seo@bodhira.test',
+      name: 'SEO Specialist',
+      phone: '+911000000010',
+      username: 'seo',
+      role: Role.Seo,
+    }),
+    branchManager: await user({
+      email: 'branchmanager@bodhira.test',
+      name: 'Branch Manager',
+      phone: '+911000000011',
+      username: 'branchmanager',
+      school_id: demo,
+      branch_id: mainBranch,
+      role: Role.BranchManager,
     }),
   };
+  await tx
+    .update(s.schools)
+    .set({ created_by: users.sales })
+    .where(eq(s.schools.id, demo));
   await tx.insert(s.parent_student).values({
     parent_id: users.parent,
     student_id: users.student,
@@ -551,6 +605,7 @@ async function seedSchoolsAndUsers(tx: Tx, password: string) {
     .insert(s.classes)
     .values({
       school_id: demo,
+      branch_id: mainBranch,
       grade: '9',
       section: 'A',
       academic_year: '2026-27',
@@ -1508,7 +1563,7 @@ async function main() {
   try {
     await seed(db);
     console.log(
-      'Seeded demo data. Sign in as super@, admin@, teacher@, student@, parent@, cms@, webadmin@ or individual@bodhira.test with the password "password".',
+      'Seeded demo data. Sign in as super@, admin@, teacher@, student@, parent@, cms@, sales@, accounts@, seo@, branchmanager@ or individual@bodhira.test with the password "password".',
     );
   } finally {
     await db.$client.end();

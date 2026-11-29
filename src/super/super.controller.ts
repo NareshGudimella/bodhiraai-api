@@ -20,13 +20,13 @@ import {
 import { RateLimit } from '../common/decorators/rate-limit';
 import { FileInterceptor } from '@nestjs/platform-express';
 import { and, desc, eq } from 'drizzle-orm';
-import { Roles } from '../common/decorators/auth.decorators';
+import { CurrentUser, Roles } from '../common/decorators/auth.decorators';
 import { ok } from '../common/http/api-response';
 import { toModel } from '../common/http/eloquent';
 import { iso8601 } from '../common/http/laravel';
 import { laravelValidate } from '../common/http/laravel-validator';
 import { pageFrom, pageMeta } from '../common/http/paginate';
-import { Role } from '../common/roles';
+import { Role, RoleGroups } from '../common/roles';
 import { DB, type Db } from '../db/db';
 import { assertNotDirect } from '../common/direct-school';
 import { asc } from '../db/helpers';
@@ -37,7 +37,12 @@ import {
   uploadOptions,
   validateWithFiles,
 } from '../storage/uploads';
-import { PLAN_PRICING, SuperService } from './super.service';
+import type { users } from '../db/types';
+import {
+  PLAN_PRICING,
+  SuperService,
+  withoutPlatformFields,
+} from './super.service';
 
 const PLANS = `in:${Object.keys(PLAN_PRICING).join(',')}`;
 
@@ -50,6 +55,7 @@ const SCHOOL_RULES = {
   country: ['nullable', 'string', 'max:80'],
   plan: ['nullable', PLANS],
   plan_expires_at: ['nullable', 'date', DATE_AFTER, DATE_BEFORE],
+  max_branches: ['nullable', 'integer', 'min:1', 'max:1000'], // not in legacy
 };
 
 /** Web\SuperAdminController's school form: the API rules plus limits, syllabi and a logo. */
@@ -87,9 +93,9 @@ export class SuperController {
     @Inject(DB) private readonly db: Db,
   ) {}
 
-  /** Route-model binding for School (soft-deleted schools 404). */
-  private findSchool(raw: string) {
-    return this.sup.findSchool(raw);
+  /** Route-model binding for School (soft-deleted schools 404; Sales: its own only, else 404). */
+  private findSchool(raw: string, user: users) {
+    return this.sup.findSchool(raw, user);
   }
 
   @Get('home')
@@ -97,8 +103,12 @@ export class SuperController {
     return ok(await this.sup.dashboard());
   }
 
+  @Roles(...RoleGroups.institutions)
   @Get('schools')
-  async schools(@Query() query: Record<string, unknown>) {
+  async schools(
+    @CurrentUser() user: users,
+    @Query() query: Record<string, unknown>,
+  ) {
     const data = await laravelValidate(this.db, query, {
       q: ['nullable', 'string', 'max:120'],
       status: ['nullable', 'in:active,inactive,suspended'],
@@ -110,48 +120,80 @@ export class SuperController {
     const { items, total } = await this.sup.paginatedSchools(
       (data.q as string | null) ?? null,
       (data.status as string | null) ?? null,
-      (data.plan as string | null) ?? null,
+      user.role === (Role.Sales as string)
+        ? null
+        : ((data.plan as string | null) ?? null),
       perPage,
       page,
+      user,
     );
     return ok(
-      items.map((s) => ({
-        id: s.id,
-        slug: s.slug, // not in legacy
-        name: s.name,
-        code: s.code,
-        email: s.email,
-        plan: s.plan,
-        status: s.status,
-        users_count: s.users_count,
-        classes_count: s.classes_count,
-        // not in legacy: Bodhira Direct, the default school (2026-11-01)
-        is_direct: s.is_direct,
-        // not in legacy API: the Blade list shows the location
-        city: s.city,
-        state: s.state,
-        plan_expires_at: s.plan_expires_at
-          ? s.plan_expires_at.toISOString().slice(0, 10)
-          : null,
-      })),
+      items.map((s) =>
+        withoutPlatformFields(user, {
+          id: s.id,
+          slug: s.slug, // not in legacy
+          name: s.name,
+          code: s.code,
+          email: s.email,
+          plan: s.plan,
+          status: s.status,
+          users_count: s.users_count,
+          classes_count: s.classes_count,
+          // not in legacy: Bodhira Direct, the default school (2026-11-01)
+          is_direct: s.is_direct,
+          // not in legacy API: the Blade list shows the location
+          city: s.city,
+          state: s.state,
+          plan_expires_at: s.plan_expires_at
+            ? s.plan_expires_at.toISOString().slice(0, 10)
+            : null,
+          max_branches: s.max_branches, // not in legacy
+          created_by: s.created_by, // not in legacy
+          // not in legacy (2026-11-29): the detailed list (max_* dropped for Sales like the other plan fields)
+          phone: s.phone,
+          country: s.country,
+          max_students: s.max_students,
+          max_teachers: s.max_teachers,
+          students_count: Number(s.students_count),
+          teachers_count: Number(s.teachers_count),
+          parents_count: Number(s.parents_count),
+          admins_count: Number(s.admins_count),
+          branches_count: Number(s.branches_count),
+          syllabi_count: Number(s.syllabi_count),
+          last_active_at: s.last_active_at
+            ? iso8601(new Date(s.last_active_at))
+            : null,
+          created_by_name: s.created_by_name,
+          created_at: iso8601(s.created_at),
+        }),
+      ),
       null,
       pageMeta(page, perPage, total),
     );
   }
 
+  @Roles(...RoleGroups.institutions)
   @Post('schools')
-  async createSchool(@Body() body: unknown) {
-    const data = await laravelValidate(this.db, body, {
-      ...SCHOOL_RULES,
-      code: ['nullable', 'string', 'max:20', 'unique:schools,code'],
-    });
-    const s = await this.sup.createSchool(data);
+  async createSchool(@CurrentUser() user: users, @Body() body: unknown) {
+    const data = await laravelValidate(
+      this.db,
+      withoutPlatformFields(user, body),
+      {
+        ...SCHOOL_RULES,
+        code: ['nullable', 'string', 'max:20', 'unique:schools,code'],
+      },
+    );
+    const s = await this.sup.createSchool(data, user);
     return ok({ id: s.id, slug: s.slug, code: s.code }, 'School created.');
   }
 
   /** New (web form): active syllabi to offer, and the school's current ones. */
+  @Roles(...RoleGroups.institutions)
   @Get('schools/form-options')
-  async schoolFormOptions(@Query('school') raw?: string) {
+  async schoolFormOptions(
+    @CurrentUser() user: users,
+    @Query('school') raw?: string,
+  ) {
     const rows = await this.db.query.syllabi.findMany({
       where: eq(syllabi.is_active, true),
       orderBy: [
@@ -167,7 +209,10 @@ export class SuperController {
             .select({ syllabus_id: school_syllabus.syllabus_id })
             .from(school_syllabus)
             .where(
-              eq(school_syllabus.school_id, (await this.findSchool(raw)).id),
+              eq(
+                school_syllabus.school_id,
+                (await this.findSchool(raw, user)).id,
+              ),
             )
             .orderBy(asc(school_syllabus.id))
         ).map((r) => r.syllabus_id)
@@ -176,26 +221,30 @@ export class SuperController {
       syllabi: rows.map((x) => toModel('syllabi', x)),
       selected,
       // not in legacy: the web plan select shows each plan's monthly price
-      plan_prices: PLAN_PRICING,
+      ...(user.role === (Role.Sales as string)
+        ? {}
+        : { plan_prices: PLAN_PRICING }),
     });
   }
 
   /** New (web form, multipart): Web\SuperAdminController::schoolStore. */
+  @Roles(...RoleGroups.institutions)
   @Post('schools/web')
   @RateLimit(10, 'user') // security: not in legacy: counted before the upload is buffered
   @UseInterceptors(FileInterceptor('logo', uploadOptions(6)))
   async createSchoolWeb(
+    @CurrentUser() user: users,
     @Body() body: unknown,
     @UploadedFile() logo?: IncomingFile,
   ) {
     const data = await validateWithFiles(
       this.db,
-      body,
+      withoutPlatformFields(user, body),
       WEB_CREATE_RULES,
       { logo },
       [LOGO_RULE],
     );
-    let s = await this.sup.createSchool(data);
+    let s = await this.sup.createSchool(data, user);
     if (Array.isArray(data.syllabi) && data.syllabi.length) {
       await this.sup.syncSyllabi(s, data.syllabi);
     }
@@ -208,19 +257,21 @@ export class SuperController {
   }
 
   /** New (web form, multipart): Web\SuperAdminController::schoolUpdate. */
+  @Roles(...RoleGroups.institutions)
   @Post('schools/:school/web')
   @HttpCode(200)
   @RateLimit(10, 'user') // security: not in legacy: counted before the upload is buffered
   @UseInterceptors(FileInterceptor('logo', uploadOptions(6)))
   async updateSchoolWeb(
+    @CurrentUser() user: users,
     @Param('school') raw: string,
     @Body() body: unknown,
     @UploadedFile() logo?: IncomingFile,
   ) {
-    const school = await this.findSchool(raw);
+    const school = await this.findSchool(raw, user);
     const data = await validateWithFiles(
       this.db,
-      body,
+      withoutPlatformFields(user, body),
       WEB_SCHOOL_RULES,
       { logo },
       [LOGO_RULE],
@@ -231,23 +282,43 @@ export class SuperController {
     return ok({ id: school.id, slug: school.slug }, 'School updated.');
   }
 
+  @Roles(...RoleGroups.institutions)
   @Get('schools/:school')
-  async school(@Param('school') raw: string) {
-    return ok(await this.sup.schoolDetail(await this.findSchool(raw)));
+  async school(@CurrentUser() user: users, @Param('school') raw: string) {
+    const d = await this.sup.schoolDetail(await this.findSchool(raw, user));
+    return ok({
+      ...d,
+      school: withoutPlatformFields(user, d.school),
+      stats: withoutPlatformFields(user, {
+        ...d.stats,
+        ...(user.role === (Role.Sales as string) && { mrr: undefined }),
+      }),
+    });
   }
 
+  @Roles(...RoleGroups.institutions)
   @Patch('schools/:school')
-  async updateSchool(@Param('school') raw: string, @Body() body: unknown) {
-    const school = await this.findSchool(raw);
-    const data = await laravelValidate(this.db, body, SCHOOL_RULES);
+  async updateSchool(
+    @CurrentUser() user: users,
+    @Param('school') raw: string,
+    @Body() body: unknown,
+  ) {
+    const school = await this.findSchool(raw, user);
+    const data = await laravelValidate(
+      this.db,
+      withoutPlatformFields(user, body),
+      SCHOOL_RULES,
+    );
     await this.sup.updateSchool(school, data);
     return ok({ id: school.id, slug: school.slug }, 'School updated.');
   }
 
+  // not in legacy: Accounts may (de)activate an institution, Sales may not.
+  @Roles(...RoleGroups.billing)
   @Post('schools/:school/toggle')
   @HttpCode(200)
-  async toggleSchool(@Param('school') raw: string) {
-    const school = await this.findSchool(raw);
+  async toggleSchool(@CurrentUser() user: users, @Param('school') raw: string) {
+    const school = await this.findSchool(raw, user);
     assertNotDirect(school, 'be deactivated'); // not in legacy
     const s = await this.sup.toggleSchool(school);
     return ok({ status: s.status }, 'Status toggled.');
@@ -282,6 +353,36 @@ export class SuperController {
         school: u.schools && !u.schools.deleted_at ? u.schools.name : null,
         status: u.status,
         created_at: iso8601(u.created_at),
+        // not in legacy (2026-11-29): detail for the role pages
+        school_id: u.school_id,
+        school_slug: u.schools && !u.schools.deleted_at ? u.schools.slug : null,
+        grade: u.grade,
+        gender: u.gender,
+        branch: u.branch_name,
+        last_login_at: iso8601(u.last_login_at),
+        classes: u.class_names,
+        parents_count: u.parents_count,
+        children_count: u.children_count,
+        classes_led: u.classes_led,
+        lessons_completed: u.lessons_completed,
+        quiz_attempts: u.quiz_attempts,
+        quiz_avg: u.quiz_avg,
+        family: u.family
+          ? (JSON.parse(u.family) as Record<string, unknown>)
+          : null,
+        // not in legacy (2026-11-29): super admins only
+        access: u.access
+          ? (JSON.parse(u.access) as Record<string, number | string | null>)
+          : null,
+        teaching: u.teaching
+          ? (JSON.parse(u.teaching) as Record<string, number | string | null>)
+          : null,
+        subscription: u.subscription
+          ? {
+              plan: u.subscription.split(':')[0],
+              status: u.subscription.split(':')[1],
+            }
+          : null,
       })),
       null,
       pageMeta(page, perPage, total),
@@ -326,6 +427,7 @@ export class SuperController {
     );
   }
 
+  @Roles(...RoleGroups.billing)
   @Get('revenue')
   async revenue() {
     return ok(await this.sup.revenue());

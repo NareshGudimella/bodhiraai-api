@@ -101,7 +101,8 @@ describe('CMS leads and media (e2e)', () => {
     const now = new Date();
 
     for (const [who, role] of [
-      ['web', 'web_admin'],
+      // web_admin is retired (content_manager now); 'web' stands for a user that may see leads.
+      ['web', 'super_admin'],
       ['content', 'content_manager'],
       ['admin', 'admin'],
     ] as const) {

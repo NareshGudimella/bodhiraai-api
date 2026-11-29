@@ -194,6 +194,32 @@ describe('Billing (e2e)', () => {
     expect(sup.body.meta).toEqual(
       expect.objectContaining({ current_page: 1, per_page: 30 }),
     );
+    // not in legacy: ?school_id= narrows to one institution's payments
+    const none = await get('super', '/super/billing?school_id=999999').expect(
+      200,
+    );
+    expect(none.body.data).toEqual([]);
+    expect(none.body.meta.total).toBe(0);
+    // not in legacy: meta.summary (all statuses) and ?status=
+    expect(none.body.meta.summary).toEqual({
+      by_status: {},
+      by_gateway: {},
+      schools: 0,
+    });
+    const s = sup.body.meta.summary;
+    expect(typeof s.schools).toBe('number');
+    const counted = Object.values(
+      s.by_status as Record<string, { count: number }>,
+    ).reduce((a, b) => a + b.count, 0);
+    expect(counted).toBe(sup.body.meta.total);
+    const paid = await get('super', '/super/billing?status=paid').expect(200);
+    expect(paid.body.meta.total).toBe(s.by_status.paid?.count ?? 0);
+    expect(
+      (paid.body.data as { status: string }[]).every(
+        (p) => p.status === 'paid',
+      ),
+    ).toBe(true);
+    expect(paid.body.meta.summary).toEqual(s);
   });
 
   it('keeps billing routes to their roles', async () => {

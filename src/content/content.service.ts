@@ -3,7 +3,9 @@ import { insertWithSlug, SLUG_WORD } from '../common/slug';
 import { eq, inArray, max } from 'drizzle-orm';
 import { dirtyFields, phpBool } from '../common/http/eloquent';
 import { forbidden, phpJsonEncode } from '../common/http/laravel';
-import { ApiException } from '../common/http/api.exception';
+import { ApiException, ValidationFailed } from '../common/http/api.exception';
+import { chapterMissing, lessonMissing, quizMissing } from './readiness';
+import { publishChapterIfReady } from './publish';
 import { Role } from '../common/roles';
 import { DB, type Db } from '../db/db';
 import { asc, countOf, mySum } from '../db/helpers';
@@ -54,6 +56,7 @@ export class ContentService {
       const admin = (user.role as Role) === Role.Admin;
       if (
         (user.role as Role) !== Role.SuperAdmin &&
+        (user.role as Role) !== Role.ContentManager &&
         (!admin || quiz.school_id !== user.school_id)
       ) {
         throw forbidden();
@@ -144,13 +147,84 @@ export class ContentService {
             description:
               (data.description as string | null | undefined) ?? null,
             sort_order: int(data.sort_order ?? (top ?? 0) + 1),
-            is_published: phpBool(data.is_published ?? true),
+            // not in legacy (2026-11-29): a new chapter has no lessons, so it starts as a
+            // draft and publishes itself once ready (src/content/publish.ts).
+            is_published: false,
+            publish_when_ready: phpBool(data.is_published ?? true),
             created_at: now,
             updated_at: now,
           })
           .returning(),
     );
+    return Object.assign(row, {
+      missing: chapterMissing(row, []),
+    });
+  }
+
+  /**
+   * not in legacy (2026-11-29): edit a chapter and publish or unpublish it. Publishing
+   * an incomplete chapter is refused with what is missing (422 `is_published`).
+   */
+  async updateChapter(chapter: chapters, data: Data) {
+    const set: Data = {};
+    if (typeof data.title === 'string' && data.title.trim())
+      set.title = data.title;
+    if ('description' in data) set.description = data.description;
+    if ('sort_order' in data && data.sort_order !== null)
+      set.sort_order = int(data.sort_order);
+    if ('is_published' in data) {
+      const want = phpBool(data.is_published);
+      if (want) {
+        const rows = await this.db.query.lessons.findMany({
+          where: eq(lessonsTable.chapter_id, chapter.id),
+          columns: { is_published: true },
+        });
+        const missing = chapterMissing(
+          { ...chapter, ...(set as Partial<chapters>) },
+          rows,
+        );
+        // Already published with the same gaps (from before these rules): may stay published.
+        const before = chapter.is_published
+          ? chapterMissing(chapter, rows)
+          : null;
+        if (
+          missing.length &&
+          !(before && missing.every((m) => before.includes(m)))
+        )
+          throw new ValidationFailed({ is_published: missing });
+      }
+      set.is_published = want;
+      set.publish_when_ready = false;
+    }
+    const fields = dirtyFields(chapter, set);
+    if (!Object.keys(fields).length) return chapter;
+    const [row] = await this.db
+      .update(chaptersTable)
+      .set({ ...fields, updated_at: new Date() })
+      .where(eq(chaptersTable.id, chapter.id))
+      .returning();
     return row;
+  }
+
+  /**
+   * not in legacy (2026-11-29): a lesson saved as published but not complete is kept as a
+   * draft that publishes itself once nothing is missing (e.g. its video has processed).
+   */
+  private gateLesson<T extends Parameters<typeof lessonMissing>[0]>(
+    row: T,
+    want: boolean,
+    before?: string[],
+  ) {
+    const missing = lessonMissing(row);
+    // Already published with the same gaps (from before these rules): stays published.
+    const grandfathered = !!before && missing.every((m) => before.includes(m));
+    return want && missing.length && !grandfathered
+      ? { is_published: false, publish_when_ready: true, missing }
+      : {
+          is_published: want,
+          publish_when_ready: false,
+          missing: want ? [] : missing,
+        };
   }
 
   async deleteChapter(chapter: chapters) {
@@ -158,6 +232,18 @@ export class ContentService {
   }
 
   async createLesson(chapter: chapters, data: Data) {
+    const draft = {
+      type: (data.type as string | undefined) ?? 'video',
+      title: data.title as string,
+      thumbnail: (data.thumbnail as string | null | undefined) ?? null,
+      content_url: (data.content_url as string | null | undefined) ?? null,
+      content_body: (data.content_body as string | null | undefined) ?? null,
+      duration_sec: int(data.duration_sec),
+      video_status: (data.video_status as string | null | undefined) ?? null,
+      video_hls_path:
+        (data.video_hls_path as string | null | undefined) ?? null,
+    };
+    const gate = this.gateLesson(draft, phpBool(data.is_published ?? true));
     const [{ top }] = await this.db
       .select({ top: max(lessonsTable.sort_order) })
       .from(lessonsTable)
@@ -190,19 +276,21 @@ export class ContentService {
             duration_sec: int(data.duration_sec),
             sort_order: int(data.sort_order ?? (top ?? 0) + 1),
             is_free: phpBool(data.is_free ?? false),
-            is_published: phpBool(data.is_published ?? true),
+            is_published: gate.is_published,
+            publish_when_ready: gate.publish_when_ready,
             created_at: now,
             updated_at: now,
           })
           .returning(),
     );
-    return row;
+    if (row.is_published) await publishChapterIfReady(this.db, chapter.id);
+    return Object.assign(row, { missing: gate.missing });
   }
 
   /** Only keys present in data change; the slug stays stable. */
   async updateLesson(lesson: lessons, data: Data) {
     const keep = (k: keyof lessons) => (k in data ? data[k] : lesson[k]);
-    const fields = dirtyFields(lesson, {
+    const next = {
       title: data.title ?? lesson.title,
       type: data.type ?? lesson.type,
       thumbnail: keep('thumbnail'),
@@ -215,15 +303,26 @@ export class ContentService {
       duration_sec: int(data.duration_sec ?? lesson.duration_sec),
       sort_order: int(data.sort_order ?? lesson.sort_order),
       is_free: phpBool(data.is_free ?? false),
-      is_published: phpBool(data.is_published ?? false),
+    };
+    const gate = this.gateLesson(
+      next as unknown as Parameters<typeof lessonMissing>[0],
+      phpBool(data.is_published ?? false),
+      lesson.is_published ? lessonMissing(lesson) : undefined,
+    );
+    const fields = dirtyFields(lesson, {
+      ...next,
+      is_published: gate.is_published,
+      publish_when_ready: gate.publish_when_ready,
     });
-    if (!Object.keys(fields).length) return lesson;
+    if (!Object.keys(fields).length)
+      return Object.assign(lesson, { missing: gate.missing });
     const [row] = await this.db
       .update(lessonsTable)
       .set({ ...fields, updated_at: new Date() })
       .where(eq(lessonsTable.id, lesson.id))
       .returning();
-    return row;
+    if (row.is_published) await publishChapterIfReady(this.db, row.chapter_id);
+    return Object.assign(row, { missing: gate.missing });
   }
 
   async deleteLesson(lesson: lessons) {
@@ -261,7 +360,8 @@ export class ContentService {
             total_marks: 0,
             pass_marks: int(data.pass_marks ?? 0),
             shuffle_questions: phpBool(data.shuffle_questions ?? true),
-            is_published: phpBool(data.is_published ?? false),
+            // not in legacy (2026-11-29): no questions yet, so never published at creation.
+            is_published: false,
             created_at: now,
             updated_at: now,
           })
@@ -280,6 +380,19 @@ export class ContentService {
     for (const k of ['subject_id', 'chapter_id'] as const)
       if (k in data) set[k] = id(data[k]);
     if ('is_published' in data) set.is_published = phpBool(data.is_published);
+    // not in legacy (2026-11-29): publishing needs a complete quiz (src/content/readiness.ts).
+    if (set.is_published === true) {
+      const missing = await this.quizMissingFor({
+        ...quiz,
+        ...(set as Partial<quizzes>),
+      });
+      const before = quiz.is_published ? await this.quizMissingFor(quiz) : null;
+      if (
+        missing.length &&
+        !(before && missing.every((m) => before.includes(m)))
+      )
+        throw new ValidationFailed({ is_published: missing });
+    }
     const fields = dirtyFields(quiz, set);
     if (!Object.keys(fields).length) return quiz;
     const [row] = await this.db
@@ -345,7 +458,47 @@ export class ContentService {
     return q;
   }
 
+  /** not in legacy (2026-11-29): what a quiz still needs before it can be published. */
+  async quizMissingFor(
+    quiz: Pick<
+      quizzes,
+      'id' | 'subject_id' | 'chapter_id' | 'duration_min' | 'pass_marks'
+    >,
+    without?: bigint,
+  ) {
+    const [qs, chapter] = await Promise.all([
+      this.db.query.questions.findMany({
+        where: eq(questionsTable.quiz_id, quiz.id),
+        orderBy: [asc(questionsTable.sort_order), asc(questionsTable.id)],
+      }),
+      quiz.chapter_id
+        ? this.db.query.chapters.findFirst({
+            where: eq(chaptersTable.id, quiz.chapter_id),
+            columns: { subject_id: true },
+          })
+        : null,
+    ]);
+    return quizMissing(
+      quiz,
+      qs.filter((x) => x.id !== without),
+      chapter?.subject_id ?? null,
+    );
+  }
+
   async deleteQuestion(question: questions) {
+    // not in legacy (2026-11-29): a published quiz must stay complete.
+    const quiz = await this.db.query.quizzes.findFirst({
+      where: eq(quizzesTable.id, question.quiz_id),
+    });
+    if (quiz?.is_published) {
+      const missing = await this.quizMissingFor(quiz, question.id);
+      if (missing.length)
+        throw new ApiException(
+          `Unpublish the quiz before removing this question: ${missing.join('; ')}.`,
+          422,
+          'quiz_incomplete',
+        );
+    }
     await this.db
       .delete(questionsTable)
       .where(eq(questionsTable.id, question.id));
