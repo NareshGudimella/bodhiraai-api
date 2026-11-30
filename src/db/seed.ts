@@ -131,7 +131,7 @@ const SCHOOLS = [
 // ---------------------------------------------------------- AcademicSeeder
 
 /** Public sample files (legacy's list). */
-const SAMPLE_VIDEOS = [
+export const SAMPLE_VIDEOS = [
   'https://download.blender.org/peach/bigbuckbunny_movies/BigBuckBunny_320x180.mp4',
   'https://test-videos.co.uk/vids/bigbuckbunny/mp4/h264/720/Big_Buck_Bunny_720_10s_1MB.mp4',
   'https://test-videos.co.uk/vids/sintel/mp4/h264/720/Sintel_720_10s_1MB.mp4',
@@ -142,13 +142,13 @@ const SAMPLE_VIDEOS = [
   'https://www.w3schools.com/html/mov_bbb.mp4',
   'https://www.learningcontainer.com/wp-content/uploads/2020/05/sample-mp4-file.mp4',
 ];
-const SAMPLE_PDFS = [
+export const SAMPLE_PDFS = [
   'https://www.africau.edu/images/default/sample.pdf',
   'https://www.orimi.com/pdf-test.pdf',
   'https://www.adobe.com/support/products/enterprise/knowledgecenter/media/c4611_sample_explain.pdf',
 ];
 
-const SUBJECTS = [
+export const SUBJECTS = [
   { name: 'Mathematics', icon: '🧮', color: '#06B6D4' },
   { name: 'Science', icon: '🔬', color: '#10B981' },
   { name: 'English', icon: '📖', color: '#F59E0B' },
@@ -157,13 +157,13 @@ const SUBJECTS = [
 ];
 
 /** [title, duration_sec] for videos; the 4th lesson of each chapter is a PDF. */
-type ChapterDef = [
+export type ChapterDef = [
   title: string,
   description: string,
   lessons: [string, number][],
   pdf: string,
 ];
-const CHAPTERS: Record<string, ChapterDef[]> = {
+export const CHAPTERS: Record<string, ChapterDef[]> = {
   Mathematics: [
     [
       'Number Systems',
@@ -326,7 +326,7 @@ const CHAPTERS: Record<string, ChapterDef[]> = {
   ],
 };
 
-const noteFor = (subject: string, chapter: string, lesson: string) =>
+export const noteFor = (subject: string, chapter: string, lesson: string) =>
   [
     'OVERVIEW',
     `In this lesson on "${lesson}" — part of ${chapter} in ${subject} — you'll build a clear, exam-ready understanding of the core idea and learn exactly how and where to apply it.`,

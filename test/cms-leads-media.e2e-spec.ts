@@ -1,10 +1,6 @@
 process.env.TZ = 'UTC';
 
 import { randomBytes } from 'node:crypto';
-import { existsSync } from 'node:fs';
-import { mkdtemp, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { Test } from '@nestjs/testing';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import { eq, inArray, like, sql } from 'drizzle-orm';
@@ -15,6 +11,9 @@ import { configureApp } from '../src/app.setup';
 import { TokenService } from '../src/auth/token.service';
 import { loadEnv } from '../src/config/env';
 import { DB, type Db } from '../src/db/db';
+import { STORAGE_NOT_CONFIGURED } from '../src/storage/storage.service';
+import { stubIntegrations } from './integrations';
+import { startS3Stub, STUB_STORAGE, type S3Stub } from './s3-stub';
 import {
   audit_logs,
   demo_requests,
@@ -60,15 +59,16 @@ function parseCsv(text: string): string[][] {
 
 /**
  * CMS lead management (demo requests, newsletter subscribers with CSV export)
- * and the media library (uploads, folders) with STORAGE_DRIVER=local into a
- * temporary LOCAL_UPLOAD_DIR. Signs in a web admin made for the test; every
+ * and the media library (uploads, folders) into an S3 stub (test/s3-stub.ts),
+ * and the 503 while storage isn't configured. Signs in a web admin made for the test; every
  * demo request, subscriber, media row, folder and audit row it makes is
  * removed afterwards.
  */
 describe('CMS leads and media (e2e)', () => {
   let app: NestExpressApplication;
   let db: Db;
-  let uploadDir: string;
+  let stub: S3Stub;
+  let settings: ReturnType<typeof stubIntegrations>;
   const envBefore: Record<string, string | undefined> = {};
   const createdUsers: bigint[] = [];
   const t: Record<string, string> = {};
@@ -84,10 +84,8 @@ describe('CMS leads and media (e2e)', () => {
   };
 
   beforeAll(async () => {
-    uploadDir = await mkdtemp(join(tmpdir(), 'bodhira-cms-'));
-    setEnv('STORAGE_DRIVER', 'local');
-    setEnv('LOCAL_UPLOAD_DIR', uploadDir);
-    setEnv('PUBLIC_URL', 'http://api.e2e.test');
+    stub = await startS3Stub();
+    setEnv('R2_ENDPOINT', stub.endpoint);
 
     const moduleRef = await Test.createTestingModule({
       imports: [AppModule],
@@ -96,6 +94,7 @@ describe('CMS leads and media (e2e)', () => {
       moduleRef.createNestApplication<NestExpressApplication>(),
     );
     await app.init();
+    settings = stubIntegrations(app);
     db = app.get<Db>(DB);
     const tokens = app.get(TokenService);
     const now = new Date();
@@ -211,7 +210,7 @@ describe('CMS leads and media (e2e)', () => {
       else process.env[k] = v;
     }
     await app?.close();
-    if (uploadDir) await rm(uploadDir, { recursive: true, force: true });
+    await stub?.close();
   });
 
   const count = async (q: ReturnType<typeof sql>) =>
@@ -500,10 +499,9 @@ describe('CMS leads and media (e2e)', () => {
   });
 
   let mediaId: bigint;
-  let storedPath: string;
-
-  it('uploads an image into a folder and lists it', async () => {
-    const png = await sharp({
+  let storedKey: string;
+  const image = () =>
+    sharp({
       create: {
         width: 3,
         height: 2,
@@ -513,6 +511,25 @@ describe('CMS leads and media (e2e)', () => {
     })
       .png()
       .toBuffer();
+
+  it('answers 503 for an upload while storage is not configured (not in legacy)', async () => {
+    const before = await db.$count(media);
+    const res = await http()
+      .post('/api/v1/cms/media')
+      .set(as('web'))
+      .field('media_folder_id', String(folderId))
+      .attach('files', await image(), `hero_banner-${tag}.png`)
+      .expect(503);
+    expect(res.body).toMatchObject({
+      success: false,
+      message: STORAGE_NOT_CONFIGURED,
+    });
+    expect(await db.$count(media)).toBe(before);
+  });
+
+  it('uploads an image into a folder and lists it', async () => {
+    settings.set('storage', STUB_STORAGE);
+    const png = await image();
     const res = await http()
       .post('/api/v1/cms/media')
       .set(as('web'))
@@ -539,12 +556,12 @@ describe('CMS leads and media (e2e)', () => {
     expect(row.alt).toMatch(/^Hero Banner \S+$/);
     expect(row.url).toMatch(
       new RegExp(
-        `^http://api\\.e2e\\.test/uploads/cloud/\\d{4}/\\d\\d/\\d\\d/hero-banner-${tag}-[A-Za-z0-9]{8}\\.png$`,
+        `^https://files\\.e2e\\.test/cloud/\\d{4}/\\d\\d/\\d\\d/hero-banner-${tag}-[A-Za-z0-9]{8}\\.png$`,
       ),
     );
     expect(row.path).toBe(row.url);
-    storedPath = join(uploadDir, row.url.replace(/^.*\/uploads\//, ''));
-    expect(existsSync(storedPath)).toBe(true);
+    storedKey = `${STUB_STORAGE.bucket}/${row.url.replace('https://files.e2e.test/', '')}`;
+    expect(stub.objects.has(storedKey)).toBe(true);
 
     const audit = await db
       .select()
@@ -579,7 +596,7 @@ describe('CMS leads and media (e2e)', () => {
     expect(
       await db.query.media.findFirst({ where: eq(media.id, mediaId) }),
     ).toBeUndefined();
-    expect(existsSync(storedPath)).toBe(false);
+    expect(stub.objects.has(storedKey)).toBe(false);
     await http()
       .delete(`/api/v1/cms/media/${mediaId}`)
       .set(as('web'))

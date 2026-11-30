@@ -1,4 +1,11 @@
-import { privateBucketFor, VIDEO_IMPORTS_PREFIX } from './storage.service';
+import { isConfigured, type StorageConfig } from '../integrations/integrations';
+import {
+  createS3Client,
+  privateBucketFor,
+  StorageService,
+  STORAGE_NOT_CONFIGURED,
+  VIDEO_IMPORTS_PREFIX,
+} from './storage.service';
 import { strSlug } from './laravel-str';
 import { checkUpload, sniff, UploadRejected } from './upload-rules';
 
@@ -64,13 +71,14 @@ describe('upload rules (FileUploadService::validate)', () => {
 describe('privateBucketFor (not in legacy)', () => {
   const cfg = {
     account_id: 'a',
+    region: null,
+    endpoint: null,
     access_key_id: 'k',
     secret_access_key: 's',
     bucket: 'pub',
     public_url: 'https://cdn.test',
     private_bucket: 'priv',
     video_bucket: 'vids',
-    legacy_bucket: null,
   };
 
   it('sends video uploads to the video bucket, everything else private', () => {
@@ -90,6 +98,74 @@ describe('privateBucketFor (not in legacy)', () => {
     ).toBe('priv');
     expect(() =>
       privateBucketFor({ ...cfg, private_bucket: null }, 'invoices/x.pdf'),
-    ).toThrow(/private R2 bucket/);
+    ).toThrow(/private bucket/);
+  });
+});
+
+describe('R2 or S3 (not in legacy, 2026-11-30)', () => {
+  const base: StorageConfig = {
+    account_id: null,
+    region: null,
+    endpoint: null,
+    access_key_id: 'k',
+    secret_access_key: 's',
+    bucket: 'pub',
+    public_url: 'https://cdn.test',
+    private_bucket: 'priv',
+    video_bucket: null,
+  };
+  const target = async (cfg: typeof base) => {
+    const c = createS3Client(cfg);
+    const ep = await c.config.endpoint?.();
+    return {
+      region: await c.config.region(),
+      host: ep?.hostname ?? null,
+      path: c.config.forcePathStyle,
+    };
+  };
+  const saved = process.env.R2_ENDPOINT;
+  beforeAll(() => delete process.env.R2_ENDPOINT);
+  afterAll(() => {
+    if (saved !== undefined) process.env.R2_ENDPOINT = saved;
+  });
+
+  it('R2 from an account id, S3 from a region, any server from an endpoint', async () => {
+    expect(await target({ ...base, account_id: 'acc1' })).toEqual({
+      region: 'auto',
+      host: 'acc1.r2.cloudflarestorage.com',
+      path: true,
+    });
+    expect(await target({ ...base, region: 'ap-south-1' })).toEqual({
+      region: 'ap-south-1',
+      host: null,
+      path: false,
+    });
+    expect(
+      await target({ ...base, endpoint: 'http://localhost:9000' }),
+    ).toEqual({ region: 'us-east-1', host: 'localhost', path: true });
+  });
+
+  it('counts as configured with any of the three', () => {
+    expect(isConfigured('storage', base)).toBe(false);
+    for (const k of ['account_id', 'region', 'endpoint'] as const)
+      expect(isConfigured('storage', { ...base, [k]: 'x' })).toBe(true);
+    expect(
+      isConfigured('storage', { ...base, region: 'x', private_bucket: null }),
+    ).toBe(false);
+  });
+
+  it('answers 503 for uploads and reads while storage is not configured', async () => {
+    const storage = new StorageService({
+      get: () => Promise.resolve(base),
+    } as never);
+    const err = { status: 503, message: STORAGE_NOT_CONFIGURED };
+    await expect(
+      storage.putBytes('a/b.txt', Buffer.from('x'), 'text/plain'),
+    ).rejects.toMatchObject(err);
+    await expect(storage.getPrivate('a/b.pdf')).rejects.toMatchObject(err);
+    // Deletes are best-effort: nothing stored, nothing to delete.
+    await expect(storage.delete('https://cdn.test/a.png')).resolves.toBe(
+      undefined,
+    );
   });
 });

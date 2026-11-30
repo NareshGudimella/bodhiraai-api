@@ -265,20 +265,18 @@ export class VideoJobs
   }
 
   /**
-   * Runs `fn` with the original on disk: the local file itself, or an R2
-   * object streamed to a temp file (removed afterwards) once there is room.
+   * Runs `fn` with the original on disk: the private object streamed to a
+   * temp file (removed afterwards) once there is room.
    */
   private async withOriginal<T>(
     key: string,
     size: number,
     fn: (path: string) => Promise<T>,
   ): Promise<T> {
-    const local = await this.storage.localPrivatePath(key);
     const dir = await mkdtemp(join(tmpdir(), 'bodhira-src-'));
     let release = () => {};
     try {
-      release = await reserveDiskSpace(dir, size, !local);
-      if (local) return await fn(local);
+      release = await reserveDiskSpace(dir, size, true);
       const path = join(dir, 'original');
       await this.storage.downloadPrivate(key, path);
       return await fn(path);

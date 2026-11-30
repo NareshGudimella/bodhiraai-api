@@ -14,6 +14,7 @@ import { eq } from 'drizzle-orm';
 import { DB, type Db } from '../src/db/db';
 import { users } from '../src/db/schema';
 import { stubIntegrations } from './integrations';
+import { startS3Stub, STUB_STORAGE, type S3Stub } from './s3-stub';
 
 loadEnv();
 
@@ -32,8 +33,12 @@ describe('Billing (e2e)', () => {
   };
   // A B2C student (no school) with an active premium subscription and invoice 1.
   const B2C_STUDENT = 10n;
+  let s3: S3Stub;
+  const r2Before = process.env.R2_ENDPOINT;
 
   beforeAll(async () => {
+    s3 = await startS3Stub();
+    process.env.R2_ENDPOINT = s3.endpoint;
     const moduleRef = await Test.createTestingModule({
       imports: [AppModule],
     }).compile();
@@ -41,9 +46,9 @@ describe('Billing (e2e)', () => {
       moduleRef.createNestApplication<NestExpressApplication>(),
     );
     await app.init();
-    stubIntegrations(app).set('payments', {
-      razorpay_webhook_secret: 'e2e-secret',
-    });
+    const settings = stubIntegrations(app);
+    settings.set('payments', { razorpay_webhook_secret: 'e2e-secret' });
+    settings.set('storage', STUB_STORAGE);
     for (const [who, identifier] of [
       ['admin', 'admin@bodhira.test'],
       ['super', 'super@bodhira.test'],
@@ -69,6 +74,9 @@ describe('Billing (e2e)', () => {
         .set(as(who));
     }
     await app.close();
+    await s3.close();
+    if (r2Before === undefined) delete process.env.R2_ENDPOINT;
+    else process.env.R2_ENDPOINT = r2Before;
   });
 
   it('serves public pricing by audience in sort order', async () => {
@@ -160,11 +168,11 @@ describe('Billing (e2e)', () => {
     await get('student', '/billing/checkout/99999').expect(404);
   });
 
-  it('shows the student’s invoice; a file left on the legacy server is not found yet', async () => {
+  it('shows the student’s invoice; a legacy PDF is not found (not carried over)', async () => {
     const { body } = await get('student', '/billing/invoices/1').expect(200);
     expect(body.data.number).toBe('BDH-INV-2026-00001');
     expect(body.data.issued_at).toMatch(/\.000000Z$/);
-    // Legacy PDFs move with the storage copy at cut-over.
+    // not in legacy (2026-11-30): legacy-app files are not carried over.
     const dl = await get('student', '/billing/invoices/1/download').expect(404);
     expect(dl.body.message).toBe('Invoice not generated yet.');
   });

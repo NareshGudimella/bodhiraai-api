@@ -448,10 +448,13 @@ export class StudentImportService {
           (r.parent_email && byEmail.get(lc(r.parent_email))) ||
           (r.parent_phone && byPhone.get(r.parent_phone)) ||
           null;
-        if (
-          match &&
-          (match.role !== 'parent' || match.school_id !== actor.school_id)
-        )
+        // not in legacy (2026-11-30): security: a branch manager links parents of its branch only.
+        const ownParent =
+          !!match &&
+          match.role === 'parent' &&
+          match.school_id === actor.school_id &&
+          (!manager || match.branch_id === actor.branch_id);
+        if (match && !ownParent)
           err(
             r.parent_email && byEmail.get(lc(r.parent_email))
               ? 'parent_email'
@@ -478,19 +481,10 @@ export class StudentImportService {
             'parent_phone',
             `Row ${seen.phone.get(r.parent_phone)} uses this phone for a student.`,
           );
-        if (
-          match &&
-          match.role === 'parent' &&
-          match.school_id === actor.school_id
-        )
+        if (ownParent)
           warnings.push(`Linked to the existing parent ${match.name}.`);
         parent = {
-          existing:
-            match &&
-            match.role === 'parent' &&
-            match.school_id === actor.school_id
-              ? { id: match.id, name: match.name }
-              : null,
+          existing: ownParent ? { id: match.id, name: match.name } : null,
           key,
           name: earlier ?? r.parent_name,
           email: r.parent_email || null,

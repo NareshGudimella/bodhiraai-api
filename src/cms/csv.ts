@@ -6,7 +6,9 @@ type Cell = string | number | bigint | Date | null | undefined;
 /** PHP fputcsv(): quote a field holding a delimiter, quote, space, tab, newline or backslash. */
 function field(v: Cell): string {
   if (v === null || v === undefined) return '';
-  const s = v instanceof Date ? (rawDateTime(v) ?? '') : String(v);
+  let s = v instanceof Date ? (rawDateTime(v) ?? '') : String(v);
+  // not in legacy (2026-11-30): security: text starting = + - @ (or tab/CR) would run as a formula in Excel.
+  if (typeof v === 'string' && /^[=+\-@\t\r]/.test(s)) s = `'${s}`;
   return /[,"\s\\]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 }
 

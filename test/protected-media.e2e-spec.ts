@@ -1,9 +1,6 @@
 process.env.TZ = 'UTC';
 
 import { createHmac, randomBytes } from 'node:crypto';
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
 import { Test } from '@nestjs/testing';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import { and, eq, inArray } from 'drizzle-orm';
@@ -29,6 +26,8 @@ import {
 import type { users as User } from '../src/db/types';
 import { signFileKey } from '../src/storage/file-url';
 import { encryptSecret } from '../src/mail/mail-crypto';
+import { stubIntegrations } from './integrations';
+import { startS3Stub, STUB_STORAGE, type S3Stub } from './s3-stub';
 import { signHlsToken } from '../src/video/hls-token';
 
 loadEnv();
@@ -45,20 +44,24 @@ const WEBM = Buffer.concat([
   randomBytes(64),
 ]);
 const PDF = Buffer.from('%PDF-1.4\n%%EOF');
-const PNG = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex');
+// A real 1×1 PNG: uploads are decoded (image-fit.ts).
+const PNG = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==',
+  'base64',
+);
 
 /**
  * security: not in legacy. Protected media (2026-11-01): signed private-file
  * links served at /files/*, private uploads, and lesson playback (encrypted
- * HLS, docs/video-hls-contract.md). Private files go to a temporary
- * LOCAL_PRIVATE_DIR. Creates its own schools, users and
+ * HLS, docs/video-hls-contract.md). Private files go to an S3 stub
+ * (test/s3-stub.ts). Creates its own schools, users and
  * content (removed afterwards).
  */
 describe('Protected media (e2e)', () => {
   let app: NestExpressApplication;
   let db: Db;
   let tokens: TokenService;
-  let privateDir: string;
+  let s3: S3Stub;
   const envBefore: Record<string, string | undefined> = {};
   const createdUsers: bigint[] = [];
   const createdSchools: bigint[] = [];
@@ -117,10 +120,13 @@ describe('Protected media (e2e)', () => {
     const u = new URL(url);
     return `${u.pathname}${u.search}`;
   };
-  const putPrivate = async (key: string, bytes: Buffer | string) => {
-    const path = join(privateDir, key);
-    await mkdir(dirname(path), { recursive: true });
-    await writeFile(path, bytes);
+  const putPrivate = (key: string, bytes: Buffer | string) => {
+    s3.objects.set(`${STUB_STORAGE.private_bucket}/${key}`, {
+      body: Buffer.from(bytes),
+      type: 'application/octet-stream',
+      modified: new Date(),
+    });
+    return Promise.resolve();
   };
 
   // Fixtures
@@ -135,10 +141,9 @@ describe('Protected media (e2e)', () => {
   const u: Record<string, User> = {};
 
   beforeAll(async () => {
-    privateDir = await mkdtemp(join(tmpdir(), 'bodhira-private-'));
-    setEnv('LOCAL_PRIVATE_DIR', privateDir);
+    s3 = await startS3Stub();
+    setEnv('R2_ENDPOINT', s3.endpoint);
     setEnv('PUBLIC_URL', 'http://files.e2e.test');
-    setEnv('STORAGE_DRIVER', 'local');
 
     const moduleRef = await Test.createTestingModule({
       imports: [AppModule],
@@ -147,6 +152,7 @@ describe('Protected media (e2e)', () => {
       moduleRef.createNestApplication<NestExpressApplication>(),
     );
     await app.init();
+    stubIntegrations(app).set('storage', STUB_STORAGE);
     db = app.get<Db>(DB);
     tokens = app.get(TokenService);
 
@@ -335,11 +341,11 @@ describe('Protected media (e2e)', () => {
         await db.delete(schools).where(inArray(schools.id, createdSchools));
     }
     await app?.close();
-    if (privateDir) await rm(privateDir, { recursive: true, force: true });
+    await s3?.close();
   });
 
   // ------------------------------------------------------------------ /files
-  describe('/files/* (local signed links)', () => {
+  describe('/files/* (signed links outside production)', () => {
     const key = `cloud/e2e/${tag}/hello file.txt`;
     const content = 'hello world 0123456789';
     beforeAll(() => putPrivate(key, content));
@@ -354,6 +360,10 @@ describe('Protected media (e2e)', () => {
       expect(res.headers['x-content-type-options']).toBe('nosniff');
       expect(res.headers['accept-ranges']).toBe('bytes');
       expect(res.headers['referrer-policy']).toBe('no-referrer');
+      // Not a PDF or media file: sandboxed, as the Worker does (served here for S3 storage).
+      expect(res.headers['content-security-policy']).toBe(
+        "default-src 'none'; sandbox",
+      );
       const maxAge = Number(
         /^private, max-age=(\d+)$/.exec(res.headers['cache-control'])?.[1],
       );
@@ -500,6 +510,8 @@ describe('Protected media (e2e)', () => {
       );
       const pdf = await http().get(local(l.content_url)).expect(200);
       expect(pdf.headers['content-type']).toBe('application/pdf');
+      // Chrome's PDF viewer refuses a sandboxed PDF.
+      expect(pdf.headers['content-security-policy']).toBeUndefined();
 
       // The edit form sends the signed links back: stored as /files/<key> again.
       await http()

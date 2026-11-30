@@ -155,7 +155,7 @@ export class TeacherInsightsController {
           id: Number(r.student_id),
           public_id: r.student_public_id,
           name: r.student,
-          avatar: r.avatar,
+          avatar: signedFileUrl(r.avatar),
         },
       })),
       null,

@@ -161,7 +161,18 @@ export class AuthController {
   @RateLimit(10, 'user', HOUR)
   @Post('web-handoff')
   @HttpCode(200)
-  async webHandoff(@CurrentUser() user: users, @Body() body: unknown) {
+  async webHandoff(
+    @CurrentUser() user: users,
+    @CurrentTokenId() tokenId: bigint,
+    @Body() body: unknown,
+  ) {
+    // not in legacy (2026-11-30): security: a 1-hour "Login as" session can't mint a normal 90-day session.
+    if (await this.tokens.isImpersonation(tokenId))
+      throw new ApiException(
+        "Can't open the web app while viewing as another user.",
+        403,
+        'impersonation',
+      );
     return ok(await this.handoff.issue(user, body));
   }
 

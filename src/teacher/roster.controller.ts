@@ -1,3 +1,4 @@
+import { IMAGE_MAX_SIDE } from '../storage/image-fit';
 import { NEW_PASSWORD_RULES } from '../common/http/rules';
 import {
   Body,
@@ -96,7 +97,10 @@ export class RosterController {
       avatarUrl: avatar
         ? await storeOrReject('avatar', () =>
             // security: not in legacy: private, served by signed link
-            this.storage.storeCloud(avatar, 'image', { private: true }),
+            this.storage.storeCloud(avatar, 'image', {
+              private: true,
+              maxSide: IMAGE_MAX_SIDE.avatar,
+            }),
           )
         : undefined,
     };

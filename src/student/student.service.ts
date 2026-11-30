@@ -93,7 +93,7 @@ export class StudentService {
         // not in legacy: 70 XP per level, as the legacy dashboard view computes it
         ...levelInfo(xp),
       },
-      continue_learning: await this.continueLearning(student, 30),
+      continue_learning: await this.continueLearning(student, 30, subjects),
       subjects,
       // The controller adds `chapters_count` to each subject from this (not in legacy API).
       chapterCounts: new Map(
@@ -602,11 +602,25 @@ export class StudentService {
     };
   }
 
-  async continueLearning(student: users, limit = 4) {
+  async continueLearning(student: users, limit = 4, subjects?: subjects[]) {
+    // not in legacy (2026-11-30): only lessons the student can still open (their subjects now,
+    // as upcomingQuizzes): progress from an earlier grade or school linked to 403 pages.
+    const subjectIds = (
+      subjects ?? (await this.subjectsForStudent(student))
+    ).map((s) => s.id);
+    if (!subjectIds.length) return [];
     const rows = await this.db.query.lesson_progress.findMany({
       where: and(
         eq(lesson_progress.student_id, student.id),
         ne(lesson_progress.status, 'completed'),
+        inArray(
+          lesson_progress.lesson_id,
+          this.db
+            .select({ id: lessonsTable.id })
+            .from(lessonsTable)
+            .innerJoin(chapters, eq(chapters.id, lessonsTable.chapter_id))
+            .where(inArray(chapters.subject_id, subjectIds)),
+        ),
       ),
       orderBy: [
         myDesc(lesson_progress.last_viewed_at),

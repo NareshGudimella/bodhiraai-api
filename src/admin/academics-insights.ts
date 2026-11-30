@@ -1,6 +1,7 @@
 import { sql, type SQL } from 'drizzle-orm';
 import { iso8601 } from '../common/http/laravel';
 import type { Db } from '../db/db';
+import { signedFileUrl } from '../storage/file-url';
 
 /**
  * not in legacy (2026-11-29): the Academics pages' numbers (classes list, class page,
@@ -168,7 +169,7 @@ export async function classInsights(db: Db, classId: bigint) {
     id: Number(s.id),
     public_id: s.public_id,
     name: s.name,
-    avatar: s.avatar,
+    avatar: signedFileUrl(s.avatar),
     status: s.status,
     roll_no: s.roll_no,
     last_login_at: iso8601(s.last_login_at ? new Date(s.last_login_at) : null),

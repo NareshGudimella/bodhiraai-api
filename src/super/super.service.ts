@@ -1,5 +1,5 @@
+import { IMAGE_MAX_SIDE } from '../storage/image-fit';
 import { Inject, Injectable } from '@nestjs/common';
-import { statfs } from 'node:fs/promises';
 import os from 'node:os';
 import { randomBytes } from 'node:crypto';
 import {
@@ -469,7 +469,7 @@ export class SuperService {
       logo,
       'image',
       `schools/${school.id}/logo`,
-      { private: true }, // security: not in legacy: served by signed link
+      { private: true, maxSide: IMAGE_MAX_SIDE.logo }, // security: not in legacy: served by signed link
     );
     const theme = await themeFromImage(logo.buffer);
     const settings = jsonCast<Record<string, unknown>>(school.settings) ?? {};
@@ -1024,46 +1024,21 @@ export class SuperService {
         latency_ms: null,
       });
     }
-    let r2: Awaited<ReturnType<StorageService['r2Config']>> = null;
-    let storageError: string | null = null;
     try {
-      r2 = await this.storage.r2Config();
-    } catch (e) {
-      storageError = e instanceof Error ? e.message : String(e);
-    }
-    if (storageError) {
-      checks.push({
-        name: 'Storage',
-        status: 'down',
-        detail: storageError,
-        latency_ms: null,
-      });
-    } else if (r2) {
+      const cfg = await this.storage.config();
       checks.push({
         name: 'Storage',
         status: 'healthy',
-        detail: `R2 bucket ${r2.bucket ?? ''}`,
+        detail: `${cfg.account_id ? 'R2' : 'S3'} bucket ${cfg.bucket ?? ''}`,
         latency_ms: null,
       });
-    } else {
-      try {
-        const fs = await statfs(
-          StorageService.localDir().replace(/\/storage\/uploads$/, ''),
-        );
-        checks.push({
-          name: 'Storage',
-          status: 'healthy',
-          detail: `${Math.round(((fs.bavail * fs.bsize) / 1024 ** 3) * 100) / 100} GB free`,
-          latency_ms: null,
-        });
-      } catch (e) {
-        checks.push({
-          name: 'Storage',
-          status: 'degraded',
-          detail: String(e),
-          latency_ms: null,
-        });
-      }
+    } catch (e) {
+      checks.push({
+        name: 'Storage',
+        status: 'down',
+        detail: e instanceof Error ? e.message : String(e),
+        latency_ms: null,
+      });
     }
     const overall = checks.every((c) => c.status === 'healthy')
       ? 'healthy'

@@ -15,6 +15,7 @@ import {
   personal_access_tokens,
   schools,
   users,
+  web_handoff_codes,
 } from '../src/db/schema';
 
 loadEnv();
@@ -121,6 +122,9 @@ describe('Institution admin Login as (e2e)', () => {
         where: eq(users.email, 'super@bodhira.test'),
       });
       await db
+        .delete(web_handoff_codes)
+        .where(inArray(web_handoff_codes.user_id, createdUsers));
+      await db
         .delete(personal_access_tokens)
         .where(inArray(personal_access_tokens.tokenable_id, createdUsers));
       if (superUser)
@@ -195,6 +199,22 @@ describe('Institution admin Login as (e2e)', () => {
       ),
     });
     expect(audit?.subject_id).toBe(u.manager.id);
+  });
+
+  // security: a 1-hour Login as session can't mint a normal web session (web handoff).
+  it("can't be turned into a normal session", async () => {
+    const { body } = await loginAs('admin', 'manager').expect(200);
+    const res = await http()
+      .post('/api/v1/auth/web-handoff')
+      .set({ Authorization: `Bearer ${body.data.token}` })
+      .send({ next: '/admin' })
+      .expect(403);
+    expect(res.body.code).toBe('impersonation');
+    await http()
+      .post('/api/v1/auth/web-handoff')
+      .set(as('manager'))
+      .send({ next: '/admin' })
+      .expect(200);
   });
 
   it('refuses anyone else', async () => {

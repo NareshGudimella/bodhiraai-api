@@ -1,3 +1,4 @@
+import { fitImage } from '../storage/image-fit';
 import { BODY_MAX, DESCRIPTION_MAX, URL_MAX } from '../common/http/rules';
 import {
   Body,
@@ -53,6 +54,7 @@ import {
   DIRECT_VIDEO_MAX_BYTES,
   type IncomingFile,
   looksLikeVideo,
+  sniff,
   VIDEO_CONTENT_TYPES,
 } from '../storage/upload-rules';
 import {
@@ -414,9 +416,13 @@ export class ContentController {
     const bytes = Buffer.from(m[2], 'base64');
     if (bytes.length > 5 * 1024 * 1024) return null;
     const ext = m[1] === 'jpeg' ? 'jpg' : m[1];
+    // not in legacy (2026-11-30): the bytes must be the image type named, within the resolution limits.
+    if (sniff(bytes) !== m[1]) return null;
+    const fitted = await fitImage(bytes, ext).catch(() => null);
+    if (!fitted) return null;
     return this.storage.putBytes(
       `lessons/${chapterId}/thumbnails/auto-${strRandom(10)}.${ext}`,
-      bytes,
+      fitted,
       `image/${m[1]}`,
       { private: true }, // security: not in legacy
     );
@@ -574,8 +580,7 @@ export class ContentController {
   /**
    * not in legacy: large lesson video upload (docs/video-hls-contract.md). The
    * browser PUTs the file to this API's own host (`stream` below), which
-   * streams it into storage; local disk answers `multipart` (the file goes with
-   * the lesson form, 200 MB).
+   * streams it into storage. Without storage configured: 503.
    */
   @Post('lessons/:lesson/video-upload')
   @HttpCode(200)
@@ -608,7 +613,8 @@ export class ContentController {
         'size',
         'File exceeds the 5 GB limit for video uploads.',
       );
-    if (!(await this.storage.r2Config())) return ok({ mode: 'multipart' });
+    // not in legacy (2026-11-30): direct upload is the only path; no storage is a 503.
+    await this.storage.config();
 
     const { token, exp } = signUpload({
       lesson: String(lesson.id),

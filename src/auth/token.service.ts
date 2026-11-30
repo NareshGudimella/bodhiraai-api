@@ -323,6 +323,15 @@ export class TokenService {
     return gone.length > 0;
   }
 
+  /** Whether a session is a super admin's or institution admin's "Login as" one. */
+  async isImpersonation(tokenId: bigint) {
+    const row = await this.db.query.personal_access_tokens.findFirst({
+      where: eq(personal_access_tokens.id, tokenId),
+      columns: { name: true },
+    });
+    return row?.name === 'impersonation';
+  }
+
   revoke(tokenId: bigint) {
     return this.db
       .delete(personal_access_tokens)

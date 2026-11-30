@@ -1,9 +1,7 @@
 process.env.TZ = 'UTC';
 
 import { createHmac } from 'node:crypto';
-import { rm } from 'node:fs/promises';
 import { asc, eq, gt, max, type AnyColumn } from 'drizzle-orm';
-import { dirname, join } from 'node:path';
 import { Test } from '@nestjs/testing';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import request from 'supertest';
@@ -15,8 +13,8 @@ import { loadEnv } from '../src/config/env';
 import { DB, type Db } from '../src/db/db';
 import { invoices, subscriptions, users } from '../src/db/schema';
 import type { subscriptions as Subscription } from '../src/db/types';
-import { StorageService } from '../src/storage/storage.service';
 import { stubIntegrations } from './integrations';
+import { startS3Stub, STUB_STORAGE, type S3Stub } from './s3-stub';
 
 loadEnv();
 
@@ -67,7 +65,12 @@ describe('Payment verification (e2e)', () => {
     };
   };
 
+  let s3: S3Stub;
+  const r2Before = process.env.R2_ENDPOINT;
+
   beforeAll(async () => {
+    s3 = await startS3Stub();
+    process.env.R2_ENDPOINT = s3.endpoint;
     let n = 0;
     fetchSpy = jest.spyOn(global, 'fetch').mockImplementation((url) => {
       if (url !== 'https://api.razorpay.com/v1/orders') {
@@ -86,6 +89,7 @@ describe('Payment verification (e2e)', () => {
     await app.init();
     settings = stubIntegrations(app);
     settings.set('payments', RAZORPAY);
+    settings.set('storage', STUB_STORAGE); // invoice PDFs
     db = app.get<Db>(DB);
     const student = (await db.query.users.findFirst({
       where: eq(users.id, STUDENT),
@@ -100,17 +104,9 @@ describe('Payment verification (e2e)', () => {
   });
 
   afterAll(async () => {
-    const issued = await db.query.invoices.findMany({
-      where: gt(invoices.id, maxInvoice),
-    });
-    // invoices/<id>/<number>.pdf: remove the invoice's folder.
-    for (const inv of issued) {
-      if (inv.pdf_path)
-        await rm(join(StorageService.privateDir(), dirname(inv.pdf_path)), {
-          recursive: true,
-          force: true,
-        });
-    }
+    await s3.close();
+    if (r2Before === undefined) delete process.env.R2_ENDPOINT;
+    else process.env.R2_ENDPOINT = r2Before;
     await db.delete(invoices).where(gt(invoices.id, maxInvoice));
     await db.delete(subscriptions).where(gt(subscriptions.id, maxSub));
     for (const { id, ...row } of saved)

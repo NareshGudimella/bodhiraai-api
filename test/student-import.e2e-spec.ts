@@ -373,6 +373,28 @@ describe('Student import (e2e)', () => {
     expect(made.branch_id).toBe(north);
   });
 
+  // security: a branch manager links only parents of its own branch (like /admin/users/:user/links).
+  it("doesn't let a branch manager link a parent outside its branch", async () => {
+    const { body } = await post('manager', '/check', {
+      rows: [
+        {
+          name: 'Z',
+          grade: '9',
+          parent_name: 'Someone',
+          parent_email: email('existingParent'),
+        },
+      ],
+    }).expect(200);
+    const r = body.data.rows[0] as {
+      ok: boolean;
+      errors: Record<string, string>;
+      warnings: string[];
+    };
+    expect(r.ok).toBe(false);
+    expect(r.errors.parent_email).toMatch(/not a parent of your/);
+    expect(r.warnings.join(' ')).not.toMatch(/Imp existingParent/);
+  });
+
   it('refuses bad requests and other roles', async () => {
     await post('admin', '/check', { rows: [] }).expect(422);
     await post('admin', '/check', {

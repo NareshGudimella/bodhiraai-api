@@ -8,6 +8,8 @@ import { configureApp } from '../src/app.setup';
 import { loadEnv } from '../src/config/env';
 import { and, eq, sql } from 'drizzle-orm';
 import { DB, type Db } from '../src/db/db';
+import { stubIntegrations } from './integrations';
+import { STUB_STORAGE } from './s3-stub';
 import { audit_logs, users as usersTable } from '../src/db/schema';
 
 loadEnv();
@@ -32,6 +34,8 @@ describe('School admin and super admin (e2e)', () => {
       moduleRef.createNestApplication<NestExpressApplication>(),
     );
     await app.init();
+    // Storage counts as healthy once configured (the health check doesn't call the bucket).
+    stubIntegrations(app).set('storage', STUB_STORAGE);
     for (const [who, identifier] of [
       ['admin', 'admin@bodhira.test'],
       ['super', 'super@bodhira.test'],

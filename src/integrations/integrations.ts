@@ -3,7 +3,7 @@
  * (Integrations), their fields and validation. Legacy (and this API until
  * 2026-11-25) read these from the environment; now only the panel counts.
  * Test-only knobs stay in the environment and can't be set here:
- * STORAGE_DRIVER, R2_ENDPOINT, MSG91_API_BASE,
+ * R2_ENDPOINT, MSG91_API_BASE,
  * ANTHROPIC_BASE_URL (read by the Anthropic SDK).
  */
 
@@ -23,9 +23,14 @@ const secret = (max = 500): FieldDef => ({ secret: true, rules: str(max) });
 const BUCKET = [...str(63), 'regex:/^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/'];
 
 export const PROVIDERS = {
-  /** Cloudflare R2 (used when STORAGE_DRIVER=r2). */
+  /** File storage: Cloudflare R2 or AWS S3 (uploads need it; StorageService). */
   storage: {
+    /** Cloudflare R2: the endpoint is https://<account_id>.r2.cloudflarestorage.com. */
     account_id: { rules: [...str(64), 'regex:/^[A-Za-z0-9]+$/'] },
+    /** not in legacy (2026-11-30): AWS S3 instead of R2, e.g. ap-south-1 (R2 uses `auto`). */
+    region: { rules: [...str(32), 'regex:/^[a-z0-9-]+$/'] },
+    /** Optional: another S3-compatible server (e.g. MinIO for local development). */
+    endpoint: { rules: ['nullable', 'url', 'max:190'] },
     access_key_id: { rules: str(190) },
     secret_access_key: secret(),
     bucket: { rules: BUCKET },
@@ -35,7 +40,6 @@ export const PROVIDERS = {
     video_bucket: {
       rules: [...BUCKET, 'different:bucket', 'different:private_bucket'],
     },
-    legacy_bucket: { rules: BUCKET },
   },
   /** MSG91 OTP API: phone sign-in codes. */
   sms: {
@@ -93,13 +97,14 @@ export const secretFields = (p: Provider) =>
 type S = string | null;
 export interface StorageConfig {
   account_id: S;
+  region: S;
+  endpoint: S;
   access_key_id: S;
   secret_access_key: S;
   bucket: S;
   public_url: S;
   private_bucket: S;
   video_bucket: S;
-  legacy_bucket: S;
 }
 export interface SmsConfig {
   enabled: boolean;
@@ -135,7 +140,7 @@ export function isConfigured<P extends Provider>(p: P, cfg: Configs[P]) {
     case 'storage': {
       const c = cfg as StorageConfig;
       return !!(
-        c.account_id &&
+        (c.account_id || c.region || c.endpoint) &&
         c.access_key_id &&
         c.secret_access_key &&
         c.bucket &&

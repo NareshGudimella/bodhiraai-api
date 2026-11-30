@@ -1,3 +1,4 @@
+import { IMAGE_MAX_SIDE } from '../storage/image-fit';
 import {
   CURRENT_PASSWORD_MAX,
   PHONE_FORMAT,
@@ -169,7 +170,10 @@ export class AccountController {
     const url = avatar
       ? await storeOrReject('avatar', () =>
           // security: not in legacy: private, served by signed link
-          this.storage.storeCloud(avatar, 'image', { private: true }),
+          this.storage.storeCloud(avatar, 'image', {
+            private: true,
+            maxSide: IMAGE_MAX_SIDE.avatar,
+          }),
         )
       : undefined;
 

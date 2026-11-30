@@ -149,8 +149,8 @@ export function fileKeyOf(value: unknown): string | null {
 
 /**
  * Response side: a stored private-column value as clients get it. `/files/<key>`
- * becomes a signed link; anything else (external links, legacy `/media/…` or
- * `/cloud/…` URLs, null) is returned unchanged. A forbidden key is returned
+ * becomes a signed link; anything else (external links, null) is returned
+ * unchanged. A forbidden key is returned
  * unsigned (unusable) rather than signed.
  */
 export function signedFileUrl<T>(value: T): T | string {

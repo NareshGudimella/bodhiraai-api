@@ -1,11 +1,10 @@
+import { HttpException } from '@nestjs/common';
 import type { NextFunction, Request, Response } from 'express';
-import { createReadStream } from 'node:fs';
-import { stat } from 'node:fs/promises';
 import { extname } from 'node:path';
 import { decodeKey, verifyFileSignature } from './file-url';
-import { StorageService } from './storage.service';
+import type { StorageService } from './storage.service';
 
-/** Content types by extension for the local driver (R2 keeps the upload's type). */
+/** Content types by extension, as the edge Worker answers in production. */
 const TYPES: Record<string, string> = {
   jpg: 'image/jpeg',
   jpeg: 'image/jpeg',
@@ -61,13 +60,13 @@ export function parseRange(
 }
 
 /**
- * security: not in legacy. `GET|HEAD /files/<key>?exp&sig` for the local
- * driver (production serves the same route from the edge Worker and the
- * private R2 bucket). 403 for a missing/wrong/expired signature or a
+ * security: not in legacy. `GET|HEAD /files/<key>?exp&sig` outside production
+ * (production serves the same route from the edge Worker): streams the object
+ * from the private bucket. 403 for a missing/wrong/expired signature or a
  * forbidden key (invoices, `..`, …), 404 when the object is missing, byte
  * ranges (206/416) for video seeking. Mounted outside the /api/v1 prefix.
  */
-export function filesHandler() {
+export function filesHandler(storage: StorageService) {
   return async (req: Request, res: Response, next: NextFunction) => {
     if (req.method !== 'GET' && req.method !== 'HEAD') return next();
     try {
@@ -88,9 +87,8 @@ export function filesHandler() {
         res.status(403).json(INVALID);
         return;
       }
-      const path = StorageService.privatePath(key);
-      const info = path ? await stat(path).catch(() => null) : null;
-      if (!path || !info?.isFile()) {
+      const info = await storage.headPrivate(key);
+      if (!info) {
         res.setHeader('Cache-Control', 'no-store');
         res.status(404).json({ message: 'Not found.' });
         return;
@@ -99,16 +97,22 @@ export function filesHandler() {
         Math.max(0, check.exp - Math.floor(Date.now() / 1000)),
         3600,
       );
-      const size = info.size;
+      const size = info.ContentLength ?? 0;
       res.setHeader(
         'Content-Type',
         TYPES[extname(key).slice(1).toLowerCase()] ??
           'application/octet-stream',
       );
       res.setHeader('Content-Disposition', 'inline');
+      // As the Worker's hardenFile(): anything but a PDF or media file gets an empty, sandboxed
+      // policy, so a stray HTML/SVG upload can't act as the site. security: not in legacy
+      const type = String(res.getHeader('Content-Type'));
+      if (!/^(application\/pdf|video\/|audio\/)/.test(type))
+        res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
       res.setHeader('Cache-Control', `private, max-age=${ttl}`);
       res.setHeader('Accept-Ranges', 'bytes');
-      res.setHeader('Last-Modified', info.mtime.toUTCString());
+      if (info.LastModified)
+        res.setHeader('Last-Modified', info.LastModified.toUTCString());
 
       const range = parseRange(req.headers.range, size);
       if (range === 'unsatisfiable') {
@@ -128,10 +132,14 @@ export function filesHandler() {
         res.end();
         return;
       }
-      const stream = createReadStream(path, { start, end });
+      const stream = (await storage.openPrivate(key, { start, end }))?.body;
+      if (!stream) return void res.end();
       stream.on('error', (e) => (res.headersSent ? res.destroy(e) : next(e)));
       stream.pipe(res);
     } catch (e) {
+      // ApiException (503 while storage isn't configured): its legacy envelope.
+      if (e instanceof HttpException && !res.headersSent)
+        return void res.status(e.getStatus()).json(e.getResponse());
       next(e);
     }
   };

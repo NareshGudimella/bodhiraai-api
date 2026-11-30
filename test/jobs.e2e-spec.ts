@@ -2,7 +2,6 @@ process.env.TZ = 'UTC';
 
 import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { existsSync } from 'node:fs';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -18,6 +17,8 @@ import { configureApp } from '../src/app.setup';
 import { TokenService } from '../src/auth/token.service';
 import { loadEnv } from '../src/config/env';
 import { DB, type Db } from '../src/db/db';
+import { stubIntegrations } from './integrations';
+import { startS3Stub, STUB_STORAGE, type S3Stub } from './s3-stub';
 import {
   chapters,
   invoices,
@@ -73,6 +74,10 @@ describe('Background jobs with Redis (e2e)', () => {
   let tokens: TokenService;
   let clip: Buffer;
   let privateDir: string;
+  let stub: S3Stub;
+  /** The private object `key` exists in the S3 stub. */
+  const stored = (key: string) =>
+    stub.objects.has(`${STUB_STORAGE.private_bucket}/${key}`);
   const envBefore: Record<string, string | undefined> = {};
   const createdUsers: bigint[] = [];
   let schoolId: bigint;
@@ -94,6 +99,7 @@ describe('Background jobs with Redis (e2e)', () => {
       logger: false,
     });
     // The worker reads its own settings (another app context), like the real one.
+    stubIntegrations(worker).set('storage', STUB_STORAGE);
     worker.get(JobsService).startWorker();
   };
 
@@ -101,8 +107,8 @@ describe('Background jobs with Redis (e2e)', () => {
     privateDir = await mkdtemp(join(tmpdir(), 'bodhira-jobs-'));
     setEnv('REDIS_URL', REDIS);
     setEnv('BULLMQ_PREFIX', PREFIX);
-    setEnv('LOCAL_PRIVATE_DIR', privateDir);
-    setEnv('STORAGE_DRIVER', 'local');
+    stub = await startS3Stub();
+    setEnv('R2_ENDPOINT', stub.endpoint);
     setEnv('PUBLIC_URL', 'http://files.e2e.test');
     // A 3 s test clip for the transcode job.
     const clipFile = join(privateDir, 'clip.mp4');
@@ -140,6 +146,7 @@ describe('Background jobs with Redis (e2e)', () => {
     );
     await app.init();
     // Demo checkout: no gateway configured (the stub's default).
+    stubIntegrations(app).set('storage', STUB_STORAGE);
     db = app.get<Db>(DB);
     tokens = app.get(TokenService);
 
@@ -241,6 +248,7 @@ describe('Background jobs with Redis (e2e)', () => {
     }
     await app?.close();
     if (privateDir) await rm(privateDir, { recursive: true, force: true });
+    await stub?.close();
   });
 
   // Filled before the worker starts, checked after.
@@ -356,7 +364,7 @@ describe('Background jobs with Redis (e2e)', () => {
       expect(row.video_hls_path).toBeNull();
       expect(row.content_url).toBeNull();
       expect(row.video_upload_key).toMatch(/^video-imports\/lessons\/.*\.mp4$/);
-      expect(existsSync(join(privateDir, row.video_upload_key!))).toBe(true);
+      expect(stored(row.video_upload_key!)).toBe(true);
       pending.lesson = id;
       pending.uploadKey = row.video_upload_key!;
 
@@ -441,9 +449,9 @@ describe('Background jobs with Redis (e2e)', () => {
       // not in legacy (2026-11-29): the waiting lesson published itself once processed.
       expect(row.is_published).toBe(true);
       expect(row.publish_when_ready).toBe(false);
-      expect(existsSync(join(privateDir, pending.uploadKey!))).toBe(false);
+      expect(stored(pending.uploadKey!)).toBe(false);
       for (const f of ['master.m3u8', '360p.m3u8'])
-        expect(existsSync(join(privateDir, row.video_hls_path!, f))).toBe(true);
+        expect(stored(`${row.video_hls_path!}${f}`)).toBe(true);
       const play = await http()
         .get(`/api/v1/lessons/${id}/playback`)
         .set(bearer(t.student))
@@ -457,7 +465,13 @@ describe('Background jobs with Redis (e2e)', () => {
         .expect(200);
       await until(
         () =>
-          Promise.resolve(!existsSync(join(privateDir, row.video_hls_path!))),
+          Promise.resolve(
+            ![...stub.objects.keys()].some((k) =>
+              k.startsWith(
+                `${STUB_STORAGE.private_bucket}/${row.video_hls_path!}`,
+              ),
+            ),
+          ),
         'the HLS delete',
       );
     });

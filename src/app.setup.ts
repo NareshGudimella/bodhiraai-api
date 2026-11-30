@@ -1,7 +1,6 @@
 import { RequestMethod } from '@nestjs/common';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import { raw } from 'express';
-import type { ServerResponse } from 'node:http';
 import helmet from 'helmet';
 import { filesHandler } from './storage/files.handler';
 import { StorageService } from './storage/storage.service';
@@ -32,21 +31,12 @@ export function configureApp(app: NestExpressApplication) {
   // a 100,000-character lesson or post body); uploads are capped per route (uploadOptions).
   app.useBodyParser('json', { limit: '1mb' });
   app.useBodyParser('urlencoded', { limit: '1mb', extended: true });
-  // Uploaded files (local driver) are embedded by the web app on another origin.
+  // Signed private files (/files/*) are embedded by the web app on another origin.
   app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } }));
-  // Local disk is development only: production stores in R2 (StorageService).
-  if (process.env.NODE_ENV !== 'production') {
-    app.useStaticAssets(StorageService.localDir(), {
-      prefix: '/uploads',
-      dotfiles: 'deny',
-      index: false,
-      setHeaders: (res: ServerResponse) =>
-        res.setHeader('X-Content-Type-Options', 'nosniff'),
-    });
-    // security: not in legacy. Private files behind signed links (file-url.ts);
-    // production serves /files/* from the edge Worker instead.
-    app.use('/files', filesHandler());
-  }
+  // security: not in legacy. Private files behind signed links (file-url.ts), from the private
+  // bucket (R2 or S3). In production the edge Worker serves them straight from R2 when it has the
+  // bucket bound, and forwards /files/* here otherwise (AWS S3; 2026-11-30).
+  app.use('/files', filesHandler(app.get(StorageService)));
   app.enableCors({
     origin: (process.env.CORS_ORIGINS ?? '').split(',').filter(Boolean),
     credentials: true,

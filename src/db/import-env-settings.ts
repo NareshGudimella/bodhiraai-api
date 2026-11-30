@@ -11,7 +11,7 @@
  * so is one with nothing set in the environment. Each save is audited.
  *
  *   storage   R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET,
- *             R2_PUBLIC_URL, R2_PRIVATE_BUCKET, R2_LEGACY_BUCKET
+ *             R2_PUBLIC_URL, R2_PRIVATE_BUCKET, R2_VIDEO_BUCKET
  *   payments  BILLING_GATEWAY, RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET,
  *             RAZORPAY_WEBHOOK_SECRET, STRIPE_SECRET, STRIPE_WEBHOOK_SECRET,
  *             BILLING_DEMO=1 (→ allow_demo)
@@ -52,7 +52,6 @@ export function envSettings(): Record<Provider | 'mail', Values> {
       public_url: e('R2_PUBLIC_URL'),
       private_bucket: e('R2_PRIVATE_BUCKET'),
       video_bucket: e('R2_VIDEO_BUCKET'),
-      legacy_bucket: e('R2_LEGACY_BUCKET'),
     },
     sms: {
       enabled: null,

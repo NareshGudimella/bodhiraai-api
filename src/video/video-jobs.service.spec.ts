@@ -1,5 +1,13 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtemp, readdir, readFile, rm, stat } from 'node:fs/promises';
+import {
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  stat,
+  writeFile,
+} from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { UnrecoverableError } from 'bullmq';
@@ -7,6 +15,7 @@ import type { Db } from '../db/db';
 import type { JobsService } from '../jobs/jobs.service';
 import { decryptSecret } from '../mail/mail-crypto';
 import { StorageService } from '../storage/storage.service';
+import { startS3Stub, STUB_STORAGE, type S3Stub } from '../../test/s3-stub';
 import { apiOrigin, signUpload, verifyUpload } from './direct-upload';
 import { statfs } from 'node:fs/promises';
 import {
@@ -22,7 +31,7 @@ import { hlsDuration, VideoJobs } from './video-jobs.service';
 
 const KEY = 'video-imports/lessons/1/clip-abcdefgh.mp4';
 
-/** Fakes the lesson row and records writes; real local storage and real ffmpeg. */
+/** Fakes the lesson row and records writes; an S3 stub (test/s3-stub.ts) and real ffmpeg. */
 function setup(lesson: Record<string, unknown> | undefined) {
   const sets: Record<string, unknown>[] = [];
   const db = {
@@ -44,7 +53,9 @@ function setup(lesson: Record<string, unknown> | undefined) {
     }),
   } as unknown as Db;
   const jobs = { handle: jest.fn(), run: jest.fn() };
-  const storage = new StorageService({} as never);
+  const storage = new StorageService({
+    get: () => Promise.resolve(STUB_STORAGE),
+  } as never);
   const svc = new VideoJobs(db, storage, jobs as unknown as JobsService);
   jest.spyOn(svc['logger'], 'warn').mockImplementation(() => undefined);
   return { svc, sets, storage };
@@ -58,13 +69,13 @@ const processing = () => ({
 
 describe('VideoJobs (video-transcode job, real ffmpeg)', () => {
   let dir: string;
+  let s3: S3Stub;
   const env: Record<string, string | undefined> = {};
   beforeAll(async () => {
     dir = await mkdtemp(join(tmpdir(), 'hls-spec-'));
-    for (const k of ['STORAGE_DRIVER', 'LOCAL_PRIVATE_DIR'])
-      env[k] = process.env[k];
-    process.env.STORAGE_DRIVER = 'local';
-    process.env.LOCAL_PRIVATE_DIR = join(dir, 'private');
+    s3 = await startS3Stub();
+    env.R2_ENDPOINT = process.env.R2_ENDPOINT;
+    process.env.R2_ENDPOINT = s3.endpoint;
     // 3 s test clip, 1280x720 with audio
     execFileSync('ffmpeg', [
       '-y',
@@ -93,6 +104,7 @@ describe('VideoJobs (video-transcode job, real ffmpeg)', () => {
       if (v === undefined) delete process.env[k];
       else process.env[k] = v;
     await rm(dir, { recursive: true, force: true });
+    await s3?.close();
   });
 
   const putOriginal = async (storage: StorageService) =>
@@ -116,7 +128,13 @@ describe('VideoJobs (video-transcode job, real ffmpeg)', () => {
     );
     expect(key).toHaveLength(16);
 
-    const root = join(StorageService.privateDir(), prefix);
+    // The private bucket's files under the prefix, on disk for ffprobe.
+    const root = join(dir, 'out');
+    await mkdir(root, { recursive: true });
+    const bucketPrefix = `${STUB_STORAGE.private_bucket}/${prefix}`;
+    for (const [k, o] of s3.objects)
+      if (k.startsWith(bucketPrefix))
+        await writeFile(join(root, k.slice(bucketPrefix.length)), o.body);
     const names = await readdir(root);
     expect(names).toEqual(
       expect.arrayContaining(['master.m3u8', '360p.m3u8', '720p.m3u8']),

@@ -1,10 +1,6 @@
 process.env.TZ = 'UTC';
 
 import { randomBytes } from 'node:crypto';
-import { existsSync } from 'node:fs';
-import { mkdtemp, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { Test } from '@nestjs/testing';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import { and, asc, eq, inArray, sql } from 'drizzle-orm';
@@ -31,12 +27,18 @@ import {
 } from '../src/db/schema';
 import type { users as User } from '../src/db/types';
 import { signFileKey } from '../src/storage/file-url';
+import { stubIntegrations } from './integrations';
+import { startS3Stub, STUB_STORAGE, type S3Stub } from './s3-stub';
 
 loadEnv();
 
 const tag = randomBytes(3).toString('hex');
 const PDF = Buffer.from('%PDF-1.4\n1 0 obj<<>>endobj\n%%EOF');
-const PNG = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex');
+// A real 1×1 PNG: uploads are decoded (image-fit.ts).
+const PNG = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==',
+  'base64',
+);
 
 /**
  * Teacher assignments, grading and quizzes: create (with attachment rules),
@@ -45,12 +47,12 @@ const PNG = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex');
  *
  * Builds its own school (class teacher, a second teacher, three students, a
  * class, quizzes and attempts) and removes every row it made afterwards,
- * notifications included. Private uploads go to a temporary LOCAL_PRIVATE_DIR.
+ * notifications included. Private uploads go to an S3 stub (test/s3-stub.ts).
  */
 describe('Teacher assignments, grading and quizzes (e2e)', () => {
   let app: NestExpressApplication;
   let db: Db;
-  let privateDir: string;
+  let stub: S3Stub;
   const envBefore: Record<string, string | undefined> = {};
   const createdUsers: bigint[] = [];
   let schoolId: bigint;
@@ -87,9 +89,8 @@ describe('Teacher assignments, grading and quizzes (e2e)', () => {
     db.$count(assignments, eq(assignments.class_id, classId));
 
   beforeAll(async () => {
-    privateDir = await mkdtemp(join(tmpdir(), 'bodhira-teacher-'));
-    setEnv('STORAGE_DRIVER', 'local');
-    setEnv('LOCAL_PRIVATE_DIR', privateDir);
+    stub = await startS3Stub();
+    setEnv('R2_ENDPOINT', stub.endpoint);
     setEnv('PUBLIC_URL', 'http://files.e2e.test');
 
     const moduleRef = await Test.createTestingModule({
@@ -99,6 +100,7 @@ describe('Teacher assignments, grading and quizzes (e2e)', () => {
       moduleRef.createNestApplication<NestExpressApplication>(),
     );
     await app.init();
+    stubIntegrations(app).set('storage', STUB_STORAGE);
     db = app.get<Db>(DB);
     const tokens = app.get(TokenService);
     const now = new Date();
@@ -300,7 +302,7 @@ describe('Teacher assignments, grading and quizzes (e2e)', () => {
       else process.env[k] = v;
     }
     await app?.close();
-    if (privateDir) await rm(privateDir, { recursive: true, force: true });
+    await stub?.close();
   });
 
   // ── Create ──
@@ -445,7 +447,9 @@ describe('Teacher assignments, grading and quizzes (e2e)', () => {
       ),
     );
     expect(
-      existsSync(join(privateDir, row.attachment_url!.slice('/files/'.length))),
+      stub.objects.has(
+        `${STUB_STORAGE.private_bucket}/${row.attachment_url!.slice('/files/'.length)}`,
+      ),
     ).toBe(true);
 
     // AssignmentPublished: one row per enrolled student, none for s3.

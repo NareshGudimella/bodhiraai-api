@@ -77,7 +77,6 @@ describe('Super admin integrations (e2e)', () => {
     bucket: 'uploads-e2e',
     public_url: 'https://files.e2e.test',
     private_bucket: 'private-e2e',
-    legacy_bucket: null,
   };
 
   beforeAll(async () => {
@@ -115,7 +114,6 @@ describe('Super admin integrations (e2e)', () => {
     });
     await new Promise<void>((r) => stub.listen(0, '127.0.0.1', r));
     const base = `http://127.0.0.1:${(stub.address() as AddressInfo).port}`;
-    setEnv('STORAGE_DRIVER', 'r2');
     setEnv('R2_ENDPOINT', `${base}/r2`);
     setEnv('ANTHROPIC_BASE_URL', `${base}/anthropic`);
     setEnv('MSG91_API_BASE', `${base}/msg91`);
@@ -200,11 +198,12 @@ describe('Super admin integrations (e2e)', () => {
         bucket: 'Bad_Bucket',
         public_url: 'not a url',
         private_bucket: 'uploads-e2e',
-        legacy_bucket: 'uploads-e2e',
+        region: 'Bad Region',
+        endpoint: 'not a url',
       })
       .expect(422);
     expect(Object.keys(bad.body.errors).sort()).toEqual(
-      ['bucket', 'public_url'].sort(),
+      ['bucket', 'endpoint', 'public_url', 'region'].sort(),
     );
     const same = await http()
       .put(`${URL}/storage`)

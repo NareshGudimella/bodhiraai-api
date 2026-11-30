@@ -24,6 +24,7 @@ import {
 import { derivedKey } from '../src/config/app-secret';
 import { signUpload } from '../src/video/direct-upload';
 import { VideoJobs } from '../src/video/video-jobs.service';
+import { STORAGE_NOT_CONFIGURED } from '../src/storage/storage.service';
 
 loadEnv();
 
@@ -122,7 +123,6 @@ describe('Video upload through the API (e2e)', () => {
     });
     await new Promise<void>((r) => stub.listen(0, '127.0.0.1', r));
     const port = (stub.address() as AddressInfo).port;
-    setEnv('STORAGE_DRIVER', 'r2');
     setEnv('R2_ENDPOINT', `http://127.0.0.1:${port}/r2`);
     setEnv('APP_SECRET', randomBytes(32).toString('base64'));
     setEnv('CORS_ORIGINS', 'https://site.e2e.test');
@@ -228,15 +228,14 @@ describe('Video upload through the API (e2e)', () => {
     stub?.close();
   });
 
-  it('answers multipart while storage is local', async () => {
-    setEnv('STORAGE_DRIVER', 'local');
+  it('answers 503 while storage is not configured (no multipart fallback)', async () => {
+    await db.delete(integration_settings);
     const res = await http()
       .post(base(lessonA))
       .set(auth)
       .send({ filename: 'a.mp4', size: 10, content_type: 'video/mp4' })
-      .expect(200);
-    expect(res.body.data).toEqual({ mode: 'multipart' });
-    setEnv('STORAGE_DRIVER', 'r2');
+      .expect(503);
+    expect(res.body.message).toBe(STORAGE_NOT_CONFIGURED);
   });
 
   it('saves the storage settings (with a video bucket)', async () => {
@@ -252,7 +251,6 @@ describe('Video upload through the API (e2e)', () => {
         public_url: 'https://files.e2e.test',
         private_bucket: 'private-e2e',
         video_bucket: 'video-e2e',
-        legacy_bucket: null,
       })
       .expect(200);
   });
