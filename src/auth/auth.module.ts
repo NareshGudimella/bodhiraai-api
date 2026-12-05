@@ -19,6 +19,11 @@ import { WebHandoffService } from './web-handoff.service';
     SessionCleanup,
     LoginAudit,
   ],
-  exports: [TokenService, StudentInviteService, LoginAudit, PasswordResetService],
+  exports: [
+    TokenService,
+    StudentInviteService,
+    LoginAudit,
+    PasswordResetService,
+  ],
 })
 export class AuthModule {}
