@@ -49,6 +49,7 @@ import {
 } from './billing.constants';
 import { BillingService, daysRemaining, isInTrial } from './billing.service';
 import { InvoiceService } from './invoice.service';
+import { SignupModeService } from './signup-mode.service';
 
 type Data = Record<string, unknown>;
 
@@ -74,6 +75,7 @@ export class CheckoutController {
     private readonly billing: BillingService,
     private readonly invoices: InvoiceService,
     private readonly storage: StorageService,
+    private readonly signupMode: SignupModeService,
   ) {}
 
   /** PricingController::show: active plans by audience, in sort order. */
@@ -88,13 +90,16 @@ export class CheckoutController {
         ),
         orderBy: [asc(plansTable.sort_order), asc(plansTable.id)],
       });
-    const [individual, school] = await Promise.all([
+    const [individual, school, signupMode] = await Promise.all([
       active('individual'),
       active('school'),
+      this.signupMode.mode(),
     ]);
     return ok({
       individual: individual.map((p) => toModel('plans', p)),
       school: school.map((p) => toModel('plans', p)),
+      // not in legacy (2026-12-03): `trial` or `direct` (PMS), for the plan buttons.
+      signup_mode: signupMode,
     });
   }
 

@@ -53,3 +53,31 @@ export async function startTrial(
     .returning();
   return { sub, trialDays };
 }
+
+/**
+ * not in legacy (2026-12-03): sign-up in the PMS's direct-payment mode. No
+ * trial: an `incomplete` subscription (no access, like the paywall's choice
+ * with live billing) that checkout activates once the payment is verified.
+ */
+export async function startUnpaid(
+  db: Writer,
+  userId: bigint,
+  plan: Plan | null,
+  cycle: string,
+  now = new Date(),
+) {
+  const [sub] = await db
+    .insert(subscriptions)
+    .values({
+      subscribable_type: 'App\\Models\\User',
+      subscribable_id: userId,
+      plan: plan?.key ?? 'trial',
+      status: 'incomplete',
+      trial_ends_at: null,
+      meta: phpJsonEncode({ cycle, selected_plan: plan?.key ?? null }),
+      created_at: now,
+      updated_at: now,
+    })
+    .returning();
+  return sub;
+}

@@ -14,7 +14,12 @@ import { ApiException, ValidationFailed } from '../common/http/api.exception';
 import { laravelValidate } from '../common/http/laravel-validator';
 import { toModel } from '../common/http/eloquent';
 import { Role } from '../common/roles';
-import { resolveIndividualPlan, startTrial } from '../billing/trial';
+import { SignupModeService } from '../billing/signup-mode.service';
+import {
+  resolveIndividualPlan,
+  startTrial,
+  startUnpaid,
+} from '../billing/trial';
 import { DB, type Db } from '../db/db';
 import { directSchoolId } from '../common/direct-school';
 import {
@@ -83,6 +88,7 @@ export class AuthService {
     @Inject(DB) private readonly db: Db,
     private readonly tokens: TokenService,
     private readonly sms: Msg91Client,
+    private readonly signupMode: SignupModeService,
   ) {}
 
   private readonly logger = new Logger('Auth');
@@ -249,6 +255,8 @@ export class AuthService {
         cycleParam === 'monthly' || cycleParam === 'yearly'
           ? cycleParam
           : 'monthly',
+      // not in legacy (2026-12-03): `trial` or `direct` (PMS), for the form's wording.
+      signup_mode: await this.signupMode.mode(),
     };
   }
 
@@ -300,6 +308,29 @@ export class AuthService {
       })
       .returning();
 
+    const paid = !!plan && (plan.monthly_price > 0 || plan.yearly_price > 0);
+    // not in legacy (2026-12-03): the PMS's direct-payment mode starts no trial
+    // (a free plan has nothing to pay, so it keeps its trial). Without a plan the
+    // student picks one on the paywall.
+    if ((!plan || paid) && (await this.signupMode.mode()) === 'direct') {
+      const sub = await startUnpaid(this.db, user.id, plan, cycle, now);
+      return {
+        result: {
+          ...(await this.session(user, 'web')),
+          checkout: plan
+            ? {
+                subscription_id: sub.id,
+                subscription_public_id: sub.public_id,
+                cycle,
+              }
+            : null,
+        },
+        message: plan
+          ? `Welcome to Bodhira! Complete your payment to start ${plan.name}.`
+          : 'Welcome to Bodhira! Choose a plan to get started.',
+      };
+    }
+
     const { sub, trialDays } = await startTrial(
       this.db,
       user.id,
@@ -308,7 +339,6 @@ export class AuthService {
       now,
     );
 
-    const paid = !!plan && (plan.monthly_price > 0 || plan.yearly_price > 0);
     return {
       result: {
         ...(await this.session(user, 'web')),

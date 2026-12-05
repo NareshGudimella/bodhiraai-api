@@ -10,6 +10,7 @@ import { ImpersonationController } from './impersonation.controller';
 import { IntegrationsController } from './integrations.controller';
 import { MailSettingsController } from './mail-settings.controller';
 import { SchoolBranchesController } from './school-branches.controller';
+import { SignupModeController } from './signup-mode.controller';
 import { SchoolAdminsController } from './school-admins.controller';
 import { SchoolAdminsService } from './school-admins.service';
 import { StaffController } from './staff.controller';
@@ -28,6 +29,7 @@ import { VideoProcessingController } from './video-processing.controller';
   ],
   controllers: [
     SuperController,
+    SignupModeController,
     CatalogueController,
     MailSettingsController,
     IntegrationsController,
