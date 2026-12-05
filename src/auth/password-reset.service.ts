@@ -11,6 +11,8 @@ import { MailService } from '../mail/mail.service';
 import { strRandom } from '../storage/laravel-str';
 import { hashPassword, verifyPassword } from './password';
 import { TokenService } from './token.service';
+import { LoginAudit } from './login-audit.service';
+import type { ClientInfo } from '../common/decorators/client.decorator';
 
 /** Laravel's lang/en/passwords.php. */
 export const PASSWORDS = {
@@ -42,6 +44,7 @@ export class PasswordResetService {
     private readonly mail: MailService,
     private readonly tokens: TokenService,
     private readonly jobs: JobsService,
+    private readonly audit: LoginAudit,
   ) {
     jobs.handle('password-reset', (d: { user: string }) =>
       this.sendEmail(BigInt(d.user)),
@@ -91,11 +94,23 @@ export class PasswordResetService {
     return PASSWORDS.neutral;
   }
 
+  /** not in legacy (2026-12-05): staff send a user the reset email (queued like the public form; one per user per minute). */
+  sendFor(userId: bigint) {
+    return this.jobs.run(
+      'password-reset',
+      { user: String(userId) },
+      {
+        jobId: `password-reset-${userId}-${Math.floor(Date.now() / 60_000)}`,
+        inline: 'background',
+      },
+    );
+  }
+
   /**
    * Creates the token and sends ResetPasswordNotification (legacy sent it
    * synchronously). A retry issues a new token, replacing the old one.
    */
-  private async sendEmail(userId: bigint) {
+  async sendEmail(userId: bigint) {
     const user = await this.db.query.users.findFirst({
       where: eq(users.id, userId),
       columns: { name: true, email: true },
@@ -136,7 +151,7 @@ export class PasswordResetService {
   }
 
   /** Password::reset(): checks the token, sets the password, rotates remember_token, deletes the token. */
-  async reset(body: unknown): Promise<string> {
+  async reset(body: unknown, client?: ClientInfo): Promise<string> {
     const data = (await laravelValidate(this.db, body, {
       token: ['required', 'string', 'max:255'],
       email: ['required', 'email', 'max:160'],
@@ -164,6 +179,7 @@ export class PasswordResetService {
       .set({
         password: await hashPassword(data.password),
         remember_token: strRandom(60),
+        must_change_password: false, // not in legacy (2026-12-05): they chose their own password
         updated_at: new Date(),
       })
       .where(eq(users.id, user.id));
@@ -172,6 +188,12 @@ export class PasswordResetService {
       .where(eq(password_reset_tokens.email, data.email));
     // security: not in legacy: a reset signs the account out everywhere.
     await this.tokens.revokeAllForUser(user.id);
+    // not in legacy (2026-12-05): shown on the Login activity dashboard.
+    if (client)
+      await this.audit.record(
+        { event: 'password_reset', result: 'success', userId: user.id },
+        client,
+      );
     this.logger.log(`Password reset for user ${user.id}`);
     return PASSWORDS.reset;
   }

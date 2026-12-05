@@ -5,6 +5,7 @@ import {
   type OnApplicationShutdown,
 } from '@nestjs/common';
 import { logSafe } from '../jobs/jobs.service';
+import { LoginAudit } from './login-audit.service';
 import { TokenService } from './token.service';
 
 /**
@@ -19,14 +20,20 @@ export class SessionCleanup
   private readonly logger = new Logger('Sessions');
   private timer: NodeJS.Timeout | null = null;
 
-  constructor(private readonly tokens: TokenService) {}
+  constructor(
+    private readonly tokens: TokenService,
+    private readonly audit: LoginAudit,
+  ) {}
 
   onApplicationBootstrap() {
     if ((process.env.APP_TYPE ?? '').trim().toUpperCase() !== 'WORKER') return;
     const run = () =>
-      this.tokens
-        .purgeExpired()
-        .then((n) => n && this.logger.log(`removed ${n} ended session(s)`))
+      Promise.all([this.tokens.purgeExpired(), this.audit.purge()])
+        .then(([n, e]) => {
+          if (n) this.logger.log(`removed ${n} ended session(s)`);
+          // not in legacy (2026-12-05): login_events are kept 180 days.
+          if (e) this.logger.log(`removed ${e} old login event(s)`);
+        })
         .catch((e: unknown) =>
           this.logger.warn(`session cleanup failed: ${logSafe(e)}`),
         );

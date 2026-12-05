@@ -966,7 +966,7 @@ async function seedCms(tx: Tx, authorId: bigint) {
     'brand.font_display': 'Poppins',
     'brand.font_body': 'Inter',
     'contact.email': 'hello@bodhira.com',
-    'contact.phone': '+91 90000 00000',
+    'contact.phone': '+91 91334 56737',
     'contact.whatsapp': '+91 90000 00000',
     'contact.address': 'Hyderabad, Telangana, India',
     'contact.map_embed': '',

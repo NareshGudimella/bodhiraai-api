@@ -15,6 +15,7 @@ import {
   type AnyColumn,
   type SQL,
 } from 'drizzle-orm';
+import { randomBytes } from 'node:crypto';
 import { hashPassword } from '../auth/password';
 import { ApiException, ValidationFailed } from '../common/http/api.exception';
 import {
@@ -353,8 +354,10 @@ export class AdminService {
         : filters.classId
           ? sql`exists (select 1 from class_student cs where cs.student_id = ${outer('users', 'id')} and cs.class_id = ${BigInt(filters.classId)})`
           : undefined,
+      // not in legacy (2026-12-05): a student in no class yet (just added or invited) shows under every
+      // year, so the admin can find them to resend an invite or enrol them.
       filters.academicYear
-        ? sql`exists (select 1 from class_student cs join classes c on c.id = cs.class_id where cs.student_id = ${outer('users', 'id')} and c.academic_year = ${filters.academicYear})`
+        ? sql`(exists (select 1 from class_student cs join classes c on c.id = cs.class_id where cs.student_id = ${outer('users', 'id')} and c.academic_year = ${filters.academicYear}) or (${outer('users', 'role')} = 'student' and not exists (select 1 from class_student cs where cs.student_id = ${outer('users', 'id')})))`
         : undefined,
       filters.link === 'none'
         ? sql`not exists (select 1 from parent_student ps where ps.student_id = ${outer('users', 'id')} or ps.parent_id = ${outer('users', 'id')})`
@@ -480,6 +483,9 @@ export class AdminService {
     if (role === (Role.BranchManager as string) && !s('email'))
       throw ValidationFailed.field('email', 'The email field is required.');
     const branchId = await this.resolveBranch(admin, role, data);
+    const invite =
+      [Role.Student, Role.Teacher, Role.Parent].includes(role as Role) &&
+      data.invite === true;
     const explicit = (s('username') ?? '').trim();
     const username = explicit
       ? explicit.replace(/[^a-z0-9\-_.]/gi, '').toLowerCase()
@@ -510,9 +516,14 @@ export class AdminService {
         gender: s('gender'),
         grade: role === (Role.Student as string) ? s('grade') : null,
         dob: dateValue(data.dob),
-        status: 'active',
+        // not in legacy (2026-12-05): an invited student has no usable password until they accept.
+        status: invite ? 'invited' : 'active',
         username,
-        ...(s('password') && { password: await hashPassword(s('password')!) }),
+        ...(invite
+          ? { password: await hashPassword(randomBytes(32).toString('hex')) }
+          : s('password') && { password: await hashPassword(s('password')!) }),
+        // not in legacy (2026-12-05): a student an admin adds finishes onboarding on first sign-in.
+        ...(role === (Role.Student as string) && { onboarded_at: null }),
         created_at: now,
         updated_at: now,
       })
@@ -592,7 +603,11 @@ export class AdminService {
     const [row] = await this.db
       .update(usersTable)
       .set({
-        status: user.status === 'active' ? 'inactive' : 'active',
+        // not in legacy (2026-12-05): toggling an invited student deactivates it (it can't be activated without a password).
+        status:
+          user.status === 'active' || user.status === 'invited'
+            ? 'inactive'
+            : 'active',
         updated_at: new Date(),
       })
       .where(eq(usersTable.id, user.id))

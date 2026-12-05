@@ -275,6 +275,7 @@ describe('Student import (e2e)', () => {
     const { body } = await post('admin', '', {
       rows,
       create_classes: true,
+      invite: false, // not in legacy (2026-12-05): invite is the default; this covers generated passwords
     }).expect(200);
     const res = body.data.results as {
       row: number;
@@ -365,7 +366,10 @@ describe('Student import (e2e)', () => {
     expect(r[2].errors.name).toMatch(/limit/);
     expect(r[0].warnings.join(' ')).toMatch(/ignored/);
     const run = (
-      await post('manager', '', { rows: rows.slice(0, 1) }).expect(200)
+      await post('manager', '', {
+        rows: rows.slice(0, 1),
+        invite: false,
+      }).expect(200)
     ).body.data.results[0];
     const made = (await db.query.users.findFirst({
       where: eq(users.id, BigInt(run.student.id)),

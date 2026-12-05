@@ -216,7 +216,10 @@ describe('Audit fixes (e2e)', () => {
       for (let i = 0; i < 11; i++)
         statuses.push(
           await authController
-            .verifyOtp({ phone: p, otp: '000000' })
+            .verifyOtp(
+              { phone: p, otp: '000000' },
+              { ip: null, userAgent: '', referer: null },
+            )
             .then(() => 200)
             .catch((e: { status: number }) => e.status),
         );
@@ -245,6 +248,32 @@ describe('Audit fixes (e2e)', () => {
     }
     expect(bodies[0]).toEqual(bodies[1]);
   }, 60_000); // 22 bcrypt compares
+
+  it('counts every format of one phone number against the same login limit', async () => {
+    // 2026-12-05: `+91 98…`, `98…` and `98-…` used to count separately (10 each).
+    const n = `98${String(Date.now()).slice(-8)}`;
+    const formats = [
+      n,
+      `+91${n}`,
+      `+91 ${n.slice(0, 5)} ${n.slice(5)}`,
+      `${n.slice(0, 5)}-${n.slice(5)}`,
+      `91${n}`,
+      `(${n.slice(0, 3)}) ${n.slice(3)}`,
+    ];
+    const statuses: number[] = [];
+    for (let i = 0; i < 11; i++) {
+      const res = await http()
+        .post('/api/v1/auth/login')
+        .set('X-Forwarded-For', `10.5.0.${i + 1}`)
+        .send({
+          identifier: formats[i % formats.length],
+          password: 'wrong-password',
+        });
+      statuses.push(res.status);
+    }
+    expect(statuses.slice(0, 10)).toEqual(Array(10).fill(422));
+    expect(statuses[10]).toBe(429);
+  }, 60_000);
 
   it('rate-limits uploads per user before the file is buffered', async () => {
     const u = await mkUser('student');

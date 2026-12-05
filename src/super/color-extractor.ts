@@ -256,3 +256,25 @@ export function deriveTheme(dominant: string[]): Theme {
 export async function themeFromImage(image: Buffer): Promise<Theme> {
   return deriveTheme(await dominantColours(image, 5));
 }
+
+/** not in legacy (2026-12-05): the Bodhira defaults, for a school with no logo theme yet. */
+export const DEFAULT_THEME: Theme = { ...DEFAULTS };
+
+/** not in legacy (2026-12-05): the shades derived from two admin-picked `#RRGGBB` colours (same steps as deriveTheme). */
+export function themeFromColours(primary: string, brand: string): Theme {
+  const p = primary.toUpperCase();
+  const b = brand.toUpperCase();
+  return {
+    primary: p,
+    primary_dark: shade(p, -25),
+    primary_light: shade(p, +75),
+    brand: b,
+    brand_mid: shade(b, +15),
+    brand_lift: shade(b, +30),
+    accent: shade(p, +40),
+  };
+}
+
+/** not in legacy (2026-12-05): text colour on the brand (sidebar/header) colour: white, or near-black on a light brand. */
+export const onBrand = (brand: string) =>
+  luma(brand) > 150 ? '#1A1A1A' : '#FFFFFF';

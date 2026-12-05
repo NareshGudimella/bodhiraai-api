@@ -31,6 +31,7 @@ import { DB, type Db } from '../db/db';
 import { asc } from '../db/helpers';
 import {
   class_student,
+  parent_contact_requests,
   branches,
   class_subject,
   classes,
@@ -52,14 +53,21 @@ import {
   guardSameSchoolUser,
 } from './admin.service';
 import { signedFileUrl } from '../storage/file-url';
+import { RateLimit } from '../common/decorators/rate-limit';
+import { StudentInviteService } from '../auth/student-invite.service';
+import { userResource } from '../auth/user.resource';
 
 const ROLES = Object.values(Role).join(',');
+/** not in legacy (2026-12-05): roles an admin may invite instead of setting a password. */
+const INVITABLE: string[] = [Role.Student, Role.Teacher, Role.Parent];
 
 /** AdminApiController::validateUser (with `->ignore($user->id)` on update). */
 const userRules = (
   ignore?: bigint,
   lockedRole?: string,
   creatable: Role[] = USER_ROLES,
+  // not in legacy (2026-12-05): an invited student has no password yet.
+  invite = false,
 ) => {
   const u = ignore ? `,${ignore}` : '';
   return {
@@ -86,11 +94,10 @@ const userRules = (
     gender: ['nullable', 'string', 'max:10'],
     grade: ['nullable', 'string', 'max:10'],
     dob: ['nullable', 'date', 'before:today', 'after:1900-01-01'],
-    password: [
-      ignore ? 'nullable' : 'required',
-      'string',
-      ...NEW_PASSWORD_RULES,
-    ],
+    password: invite
+      ? ['nullable']
+      : [ignore ? 'nullable' : 'required', 'string', ...NEW_PASSWORD_RULES],
+    invite: ['nullable', 'boolean'], // not in legacy (2026-12-05)
   };
 };
 
@@ -103,6 +110,7 @@ export class AdminController {
   constructor(
     private readonly admin: AdminService,
     private readonly content_: AdminContentService,
+    private readonly invites: StudentInviteService,
     @Inject(DB) private readonly db: Db,
   ) {}
 
@@ -206,6 +214,19 @@ export class AdminController {
 
   @Post('users')
   async createUser(@CurrentUser() user: users, @Body() body: unknown) {
+    // not in legacy (2026-12-05): a student, teacher or parent is invited (no password) unless invite=false or a password is sent.
+    const b = (body ?? {}) as {
+      role?: unknown;
+      invite?: unknown;
+      password?: unknown;
+    };
+    const flag = [true, 'true', 1, '1'].includes(b.invite as never)
+      ? true
+      : [false, 'false', 0, '0'].includes(b.invite as never)
+        ? false
+        : null;
+    const invite =
+      INVITABLE.includes(b.role as string) && (flag ?? !b.password);
     const data = await laravelValidate(
       this.db,
       body,
@@ -214,14 +235,76 @@ export class AdminController {
         undefined,
         undefined,
         user.role === (Role.Admin as string) ? EDITABLE_ROLES : USER_ROLES,
+        invite,
       ),
     );
     await this.admin.enforceSeatCap(user, data.role as string);
-    const created = await this.admin.createUser(user, data);
+    const created = await this.admin.createUser(user, { ...data, invite });
     return ok(
-      { id: created.id, public_id: created.public_id },
+      {
+        ...userResource(created),
+        username: created.username,
+        invite: invite ? await this.invites.issue(user, created) : null,
+      },
       'User created.',
     );
+  }
+
+  /** not in legacy (2026-12-05): a new invite link for a student, teacher or parent who hasn't accepted yet (the old link stops working). */
+  @Post('users/:user/invite')
+  @HttpCode(200)
+  @RateLimit(30, 'user', 60 * 60_000)
+  async resendInvite(
+    @CurrentUser() user: users,
+    @Param('user') raw: string,
+    @Body() body: unknown,
+  ) {
+    const u = await this.findUser(raw);
+    await guardSameSchoolUser(this.db, user, u);
+    if (!INVITABLE.includes(u.role) || u.status !== 'invited')
+      throw new ApiException(
+        'This user is not waiting for an invite.',
+        422,
+        'not_invited',
+      );
+    // `notify: false`: just a fresh link to copy and share (no email or WhatsApp).
+    const notify = (body as { notify?: unknown } | null)?.notify !== false;
+    return ok(
+      await this.invites.issue(user, u, notify),
+      notify ? 'Invite sent.' : 'New invite link created.',
+    );
+  }
+
+  /** not in legacy (2026-12-05): the school handled a parent contact a student added while onboarding. */
+  @Post('parent-contacts/:id/status')
+  @HttpCode(200)
+  async parentContactStatus(
+    @CurrentUser() user: users,
+    @Param('id') raw: string,
+    @Body() body: unknown,
+  ) {
+    const id = routeId(raw, 'ParentContactRequest');
+    const req = await this.db.query.parent_contact_requests.findFirst({
+      where: eq(parent_contact_requests.id, id),
+    });
+    if (!req) throw modelNotFound('ParentContactRequest', id);
+    await guardSameSchoolUser(
+      this.db,
+      user,
+      await this.findUser(String(req.student_id)),
+    );
+    const data = await laravelValidate(this.db, body, {
+      status: ['required', 'in:linked,dismissed'],
+    });
+    await this.db
+      .update(parent_contact_requests)
+      .set({
+        status: data.status as string,
+        handled_by: user.id,
+        updated_at: new Date(),
+      })
+      .where(eq(parent_contact_requests.id, id));
+    return ok({ id: req.id, status: data.status }, 'Parent contact updated.');
   }
 
   /** New (not in the legacy API): seat usage panel of the legacy web create-user page. */
@@ -263,6 +346,25 @@ export class AdminController {
       status: u.status,
       branch_id: u.branch_id, // not in legacy
       branch, // not in legacy
+      // not in legacy (2026-12-05): parent contacts the student added while onboarding.
+      ...(u.role === (Role.Student as string) && {
+        parent_contact_requests: (
+          await this.db.query.parent_contact_requests.findMany({
+            where: and(
+              eq(parent_contact_requests.student_id, u.id),
+              eq(parent_contact_requests.status, 'pending'),
+            ),
+            orderBy: [asc(parent_contact_requests.id)],
+          })
+        ).map((r) => ({
+          id: r.id,
+          name: r.name,
+          phone: r.phone,
+          email: r.email,
+          relation: r.relation,
+          created_at: iso8601(r.created_at),
+        })),
+      }),
     });
   }
 

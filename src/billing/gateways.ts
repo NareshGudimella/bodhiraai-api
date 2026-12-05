@@ -91,11 +91,21 @@ const falsy = (v: unknown) =>
   v === '0' ||
   (Array.isArray(v) && !v.length);
 
+/** not in legacy (2026-12-05): the payment method (card, upi, ...) a Razorpay payload names. */
+const methodOf = (event: Event) => {
+  const m = dig(event, 'payload', 'payment', 'entity', 'method');
+  return typeof m === 'string' && m ? m.slice(0, 30) : null;
+};
+
 /** `json_decode($payload, true) ?: []`. */
 function decodeOrEmpty(payload: string): unknown {
   const v = phpJsonDecode(payload);
   return falsy(v) ? [] : v;
 }
+
+/** not in legacy (2026-12-05): the GST inside a school payment's amount. */
+export type GstPart = { rate_bps: number; paise: number };
+const NO_GST: GstPart = { rate_bps: 0, paise: 0 };
 
 export interface CheckoutPayload {
   gateway: string;
@@ -141,6 +151,7 @@ abstract class Gateway {
     plan: string,
     amountPaise: number,
     currency: string,
+    tax: GstPart,
   ) {
     const now = new Date();
     const [row] = await this.db
@@ -152,6 +163,8 @@ abstract class Gateway {
         amount_paise: BigInt(amountPaise),
         currency,
         status: 'pending',
+        tax_rate_bps: tax.rate_bps,
+        tax_paise: BigInt(tax.paise),
         created_at: now,
         updated_at: now,
       })
@@ -189,6 +202,11 @@ abstract class Gateway {
     const changed: Record<string, unknown> = dirtyFields(payment, fields);
     if (!sameJson(payment.meta, meta)) changed.meta = meta;
     const now = new Date();
+    // not in legacy (2026-12-05): the payment status dashboard's ledger fields.
+    changed.paid_at = now;
+    changed.failure_reason = null;
+    const method = methodOf(event);
+    if (method) changed.method = method;
     // security: not in legacy: a payment is applied once. The pending → paid
     // switch is one conditional UPDATE, so a re-sent `payment.captured`, the
     // `order.paid` that follows it, or two parallel deliveries can't extend
@@ -205,11 +223,14 @@ abstract class Gateway {
       this.logger.log(`Payment ${payment.id} already applied; event ignored`);
       return payment;
     }
-    await this.activateSchool(
-      payment.school_id,
-      payment.plan,
-      fields.period_end,
-    );
+    // not in legacy (2026-12-05): an individual payment activates its subscription in the webhook controller.
+    if (payment.school_id !== null && payment.kind !== 'individual') {
+      await this.activateSchool(
+        payment.school_id,
+        payment.plan,
+        fields.period_end,
+      );
+    }
     const fresh = await this.db.query.payments.findFirst({
       where: eq(paymentsTable.id, payment.id),
     });
@@ -276,6 +297,7 @@ export class RazorpayGateway extends Gateway {
     plan: string,
     amountPaise: number,
     currency = 'INR',
+    tax: GstPart = NO_GST,
   ): Promise<CheckoutPayload> {
     if (!this.isConfigured()) assertDemoBilling(this.cfg);
     const payment = await this.pendingPayment(
@@ -283,6 +305,7 @@ export class RazorpayGateway extends Gateway {
       plan,
       amountPaise,
       currency,
+      tax,
     );
 
     if (!this.isConfigured()) {
@@ -331,7 +354,7 @@ export class RazorpayGateway extends Gateway {
     const auth = Buffer.from(
       `${this.keyId()}:${this.cfg.razorpay_key_secret ?? ''}`,
     ).toString('base64');
-    const resp = await fetch('https://api.razorpay.com/v1/orders', {
+    const resp = await fetch(`${razorpayApi()}/v1/orders`, {
       method: 'POST',
       headers: {
         Authorization: `Basic ${auth}`,
@@ -390,6 +413,14 @@ export class RazorpayGateway extends Gateway {
 
       const payment = await this.byOrderId(orderId);
       if (!payment) return null;
+      // not in legacy (2026-12-05): a student's order is paid only for its own amount.
+      const paid = dig(payload, 'payment', 'entity', 'amount');
+      if (
+        payment.kind === 'individual' &&
+        paid !== null &&
+        Number(paid) !== Number(payment.amount_paise)
+      )
+        return null;
       return this.markPaid(
         payment,
         dig(payload, 'payment', 'entity', 'id'),
@@ -405,8 +436,16 @@ export class RazorpayGateway extends Gateway {
       // security: not in legacy: a late or replayed failure can't undo a paid payment.
       if (payment.status === 'paid') return payment;
       const meta = phpJsonEncode(event);
+      // not in legacy (2026-12-05): why it failed, and how it was paid, for the status dashboard.
+      const reason = dig(payload, 'payment', 'entity', 'error_description');
+      const method = methodOf(event);
       const changed: Record<string, unknown> = dirtyFields(payment, {
         status: 'failed',
+        failure_reason:
+          typeof reason === 'string' && reason
+            ? reason.slice(0, 500)
+            : 'Payment failed at the gateway',
+        ...(method && { method }),
       });
       if (!sameJson(payment.meta, meta)) changed.meta = meta;
       if (Object.keys(changed).length) {
@@ -436,6 +475,7 @@ export class StripeGateway extends Gateway {
     plan: string,
     amountPaise: number,
     currency = 'INR',
+    tax: GstPart = NO_GST,
   ): Promise<CheckoutPayload> {
     if (!this.isConfigured()) assertDemoBilling(this.cfg);
     const payment = await this.pendingPayment(
@@ -443,6 +483,7 @@ export class StripeGateway extends Gateway {
       plan,
       amountPaise,
       currency,
+      tax,
     );
 
     if (!this.isConfigured()) {
@@ -557,6 +598,13 @@ export type BillingGateway = RazorpayGateway | StripeGateway;
  * authenticated call per gateway with keys (Razorpay: list one payment;
  * Stripe: the balance). Throws on the first failure. Returns what was checked.
  */
+/** RAZORPAY_API_BASE: test-only knob (a local stub); never set in production. */
+const razorpayApi = () =>
+  (process.env.RAZORPAY_API_BASE || 'https://api.razorpay.com').replace(
+    /\/+$/,
+    '',
+  );
+
 export async function testGatewayKeys(cfg: PaymentsConfig): Promise<string[]> {
   const checked: string[] = [];
   const get = async (name: string, url: string, auth: string) => {
@@ -570,7 +618,7 @@ export async function testGatewayKeys(cfg: PaymentsConfig): Promise<string[]> {
   if (cfg.razorpay_key_id && cfg.razorpay_key_secret)
     await get(
       'Razorpay',
-      'https://api.razorpay.com/v1/payments?count=1',
+      `${razorpayApi()}/v1/payments?count=1`,
       `Basic ${Buffer.from(`${cfg.razorpay_key_id}:${cfg.razorpay_key_secret}`).toString('base64')}`,
     );
   if (cfg.stripe_secret)

@@ -18,6 +18,7 @@ import {
   text,
   timestamp,
   uniqueIndex,
+  varchar,
   type PgTableExtraConfigValue,
 } from 'drizzle-orm/pg-core';
 import { citext } from './citext';
@@ -798,6 +799,13 @@ export const invoices = pgTable(
     paid_at: timestamp('paid_at', { mode: 'date', precision: 0 }),
     pdf_path: citext('pdf_path'),
     email_sent_at: timestamp('email_sent_at', { mode: 'date', precision: 0 }),
+    // not in legacy (2026-12-05): WhatsApp delivery, the last delivery error, and the recipients already reached (JSON array, so a retry repeats nobody).
+    whatsapp_sent_at: timestamp('whatsapp_sent_at', {
+      mode: 'date',
+      precision: 0,
+    }),
+    delivery_error: text('delivery_error'),
+    delivered_to: text('delivered_to'),
     billing_name: citext('billing_name'),
     billing_email: citext('billing_email'),
     billing_address: text('billing_address'),
@@ -809,6 +817,8 @@ export const invoices = pgTable(
   (t) => [
     uniqueIndex('invoices_public_id_unique').on(t.public_id),
     uniqueIndex('invoices_number_unique').on(t.number),
+    // not in legacy (2026-12-05): a payment has one invoice (NULLs repeat).
+    uniqueIndex('invoices_payment_id_unique').on(t.payment_id),
     foreignKey({
       name: 'invoices_payment_id_foreign',
       columns: [t.payment_id],
@@ -1336,7 +1346,8 @@ export const payments = pgTable(
     id: bigint('id', { mode: 'bigint' })
       .primaryKey()
       .generatedByDefaultAsIdentity(),
-    school_id: bigint('school_id', { mode: 'bigint' }).notNull(),
+    // not in legacy (2026-12-05): null for an individual (student) payment.
+    school_id: bigint('school_id', { mode: 'bigint' }),
     gateway: citext('gateway').notNull(),
     gateway_payment_id: citext('gateway_payment_id'),
     gateway_order_id: citext('gateway_order_id'),
@@ -1349,16 +1360,97 @@ export const payments = pgTable(
     meta: text('meta'),
     created_at: timestamp('created_at', { mode: 'date', precision: 0 }),
     updated_at: timestamp('updated_at', { mode: 'date', precision: 0 }),
+    // not in legacy (2026-12-05): the payment status dashboard's ledger fields.
+    user_id: bigint('user_id', { mode: 'bigint' }),
+    subscription_id: bigint('subscription_id', { mode: 'bigint' }),
+    kind: text('kind').notNull().default('school'), // 'school' | 'individual'
+    method: text('method'), // card / upi / netbanking / wallet, when the gateway says
+    failure_reason: text('failure_reason'),
+    paid_at: timestamp('paid_at', { mode: 'date', precision: 0 }),
+    // not in legacy (2026-12-05): the GST inside amount_paise (rate from Web Studio → Billing).
+    tax_rate_bps: integer('tax_rate_bps').notNull().default(0),
+    tax_paise: bigint('tax_paise', { mode: 'bigint' }).notNull().default(sql`0`),
   },
-  (t) => [
+  // return type written out: payments and subscriptions point at each other, which TS can't infer.
+  (t): PgTableExtraConfigValue[] => [
     foreignKey({
       name: 'payments_school_id_foreign',
       columns: [t.school_id],
       foreignColumns: [schools.id],
     }).onDelete('cascade'),
+    foreignKey({
+      name: 'payments_user_id_foreign',
+      columns: [t.user_id],
+      foreignColumns: [users.id],
+    }).onDelete('set null'),
+    foreignKey({
+      name: 'payments_subscription_id_foreign',
+      columns: [t.subscription_id],
+      foreignColumns: [subscriptions.id],
+    }).onDelete('set null'),
     index('payments_gateway_order_id_index').on(t.gateway_order_id),
     index('payments_gateway_payment_id_index').on(t.gateway_payment_id),
     index('payments_school_id_index').on(t.school_id),
+    index('payments_status_created_at_index').on(t.status, t.created_at),
+    index('payments_gateway_created_at_index').on(t.gateway, t.created_at),
+  ],
+);
+
+// not in legacy (2026-12-05): one row per gateway webhook delivery (no payloads), for the payment status dashboard.
+export const payment_events = pgTable(
+  'payment_events',
+  {
+    id: bigint('id', { mode: 'bigint' })
+      .primaryKey()
+      .generatedByDefaultAsIdentity(),
+    gateway: text('gateway').notNull(),
+    event: text('event').notNull(),
+    order_id: text('order_id'),
+    payment_id: text('payment_id'),
+    signature_ok: boolean('signature_ok').notNull(),
+    outcome: text('outcome').notNull(), // applied | ignored | rejected | error
+    error: text('error'),
+    created_at: timestamp('created_at', { mode: 'date', precision: 0 })
+      .notNull()
+      .defaultNow(),
+  },
+  (t) => [index('payment_events_created_at_index').on(t.created_at)],
+);
+
+// not in legacy (2026-12-05): one row per sign-in attempt and sign-out/session event, for the Login activity dashboard (kept 180 days).
+export const login_events = pgTable(
+  'login_events',
+  {
+    id: bigint('id', { mode: 'bigint' })
+      .primaryKey()
+      .generatedByDefaultAsIdentity(),
+    user_id: bigint('user_id', { mode: 'bigint' }),
+    identifier: text('identifier'), // masked, only when no account matched
+    role: text('role'),
+    school_id: bigint('school_id', { mode: 'bigint' }),
+    event: text('event').notNull(),
+    method: text('method'),
+    app: text('app'),
+    result: text('result').notNull(),
+    reason: text('reason'),
+    ip: text('ip'),
+    user_agent: text('user_agent'),
+    device: text('device'),
+    session_id: bigint('session_id', { mode: 'bigint' }),
+    created_at: timestamp('created_at', { mode: 'date', precision: 0 })
+      .notNull()
+      .defaultNow(),
+  },
+  (t) => [
+    foreignKey({
+      name: 'login_events_user_id_foreign',
+      columns: [t.user_id],
+      foreignColumns: [users.id],
+    }).onDelete('set null'),
+    index('login_events_created_at_index').on(t.created_at),
+    index('login_events_user_id_created_at_index').on(t.user_id, t.created_at),
+    index('login_events_ip_created_at_index').on(t.ip, t.created_at),
+    index('login_events_result_created_at_index').on(t.result, t.created_at),
   ],
 );
 
@@ -1769,6 +1861,74 @@ export const student_enquiries = pgTable(
   (t) => [index('student_enquiries_status_index').on(t.status)],
 );
 
+// not in legacy (2026-12-05): study notes (owner item 18): files teachers/admins share with a class.
+export const study_notes = pgTable(
+  'study_notes',
+  {
+    id: bigint('id', { mode: 'bigint' })
+      .primaryKey()
+      .generatedByDefaultAsIdentity(),
+    public_id: text('public_id')
+      .notNull()
+      .default(sql`bodhira_public_id()`),
+    school_id: bigint('school_id', { mode: 'bigint' }).notNull(),
+    branch_id: bigint('branch_id', { mode: 'bigint' }),
+    class_id: bigint('class_id', { mode: 'bigint' }).notNull(),
+    subject_id: bigint('subject_id', { mode: 'bigint' }),
+    chapter_id: bigint('chapter_id', { mode: 'bigint' }),
+    title: citext('title').notNull(),
+    description: text('description'),
+    // Private storage value `/files/<key>`; responses sign it.
+    file: text('file').notNull(),
+    file_name: citext('file_name').notNull(),
+    file_type: citext('file_type').notNull(),
+    size: bigint('size', { mode: 'number' }).notNull().default(0),
+    created_by: bigint('created_by', { mode: 'bigint' }),
+    is_published: boolean('is_published').notNull().default(true),
+    created_at: timestamp('created_at', { mode: 'date', precision: 0 }),
+    updated_at: timestamp('updated_at', { mode: 'date', precision: 0 }),
+    deleted_at: timestamp('deleted_at', { mode: 'date', precision: 0 }),
+  },
+  (t) => [
+    uniqueIndex('study_notes_public_id_unique').on(t.public_id),
+    foreignKey({
+      name: 'study_notes_school_id_foreign',
+      columns: [t.school_id],
+      foreignColumns: [schools.id],
+    }).onDelete('cascade'),
+    foreignKey({
+      name: 'study_notes_branch_id_foreign',
+      columns: [t.branch_id],
+      foreignColumns: [branches.id],
+    }).onDelete('set null'),
+    foreignKey({
+      name: 'study_notes_class_id_foreign',
+      columns: [t.class_id],
+      foreignColumns: [classes.id],
+    }).onDelete('cascade'),
+    foreignKey({
+      name: 'study_notes_subject_id_foreign',
+      columns: [t.subject_id],
+      foreignColumns: [subjects.id],
+    }).onDelete('set null'),
+    foreignKey({
+      name: 'study_notes_chapter_id_foreign',
+      columns: [t.chapter_id],
+      foreignColumns: [chapters.id],
+    }).onDelete('set null'),
+    foreignKey({
+      name: 'study_notes_created_by_foreign',
+      columns: [t.created_by],
+      foreignColumns: [users.id],
+    }).onDelete('set null'),
+    index('study_notes_class_id_created_at_index').on(t.class_id, t.created_at),
+    index('study_notes_school_id_index').on(t.school_id),
+    index('study_notes_subject_id_index').on(t.subject_id),
+    index('study_notes_chapter_id_index').on(t.chapter_id),
+    index('study_notes_created_by_index').on(t.created_by),
+  ],
+);
+
 export const subjects = pgTable(
   'subjects',
   {
@@ -1832,7 +1992,7 @@ export const subscriptions = pgTable(
     created_at: timestamp('created_at', { mode: 'date', precision: 0 }),
     updated_at: timestamp('updated_at', { mode: 'date', precision: 0 }),
   },
-  (t) => [
+  (t): PgTableExtraConfigValue[] => [
     uniqueIndex('subscriptions_public_id_unique').on(t.public_id),
     foreignKey({
       name: 'subscriptions_source_payment_id_foreign',
@@ -1998,6 +2158,18 @@ export const users = pgTable(
       cards?: string;
     }>(),
     status: citext('status').notNull().default('active'),
+    // not in legacy (2026-12-05): the app/site link code (?ref=) a B2C student signed up through.
+    referral_code: varchar('referral_code', { length: 32 }),
+    // not in legacy (2026-12-05): null = a student an admin added who hasn't finished onboarding
+    // (default now(): everyone else, and every existing user, counts as onboarded).
+    onboarded_at: timestamp('onboarded_at', {
+      mode: 'date',
+      precision: 0,
+    }).default(sql`now()`),
+    // not in legacy (2026-12-05): set when staff set a temporary password; cleared when the user changes it.
+    must_change_password: boolean('must_change_password')
+      .notNull()
+      .default(false),
     otp: citext('otp'),
     otp_expires_at: timestamp('otp_expires_at', { mode: 'date', precision: 0 }),
     last_login_at: timestamp('last_login_at', { mode: 'date', precision: 0 }),
@@ -2032,6 +2204,7 @@ export const users = pgTable(
     index('users_branch_id_index').on(t.branch_id),
     // Not in legacy: sign-up counts on the super admin dashboard.
     index('users_created_at_index').on(t.created_at),
+    index('users_referral_code_index').on(t.referral_code),
   ],
 );
 
@@ -2914,3 +3087,90 @@ export const integration_settings = pgTable('integration_settings', {
   updated_by: bigint('updated_by', { mode: 'bigint' }),
   updated_at: timestamp('updated_at', { mode: 'date', precision: 3 }).notNull(),
 });
+
+// not in legacy (2026-12-05): the link an admin-added student opens to set a password
+// (POST /auth/invite/*). Only the sha256 of the token is stored; one live invite per user.
+export const student_invites = pgTable(
+  'student_invites',
+  {
+    id: bigint('id', { mode: 'bigint' })
+      .primaryKey()
+      .generatedByDefaultAsIdentity(),
+    user_id: bigint('user_id', { mode: 'bigint' }).notNull(),
+    token_hash: text('token_hash').notNull(),
+    expires_at: timestamp('expires_at', {
+      mode: 'date',
+      precision: 3,
+    }).notNull(),
+    created_by: bigint('created_by', { mode: 'bigint' }),
+    sent_email_at: timestamp('sent_email_at', { mode: 'date', precision: 3 }),
+    sent_whatsapp_at: timestamp('sent_whatsapp_at', {
+      mode: 'date',
+      precision: 3,
+    }),
+    used_at: timestamp('used_at', { mode: 'date', precision: 3 }),
+    revoked_at: timestamp('revoked_at', { mode: 'date', precision: 3 }),
+    created_at: timestamp('created_at', {
+      mode: 'date',
+      precision: 3,
+    }).notNull(),
+  },
+  (t) => [
+    foreignKey({
+      name: 'student_invites_user_id_foreign',
+      columns: [t.user_id],
+      foreignColumns: [users.id],
+    }).onDelete('cascade'),
+    foreignKey({
+      name: 'student_invites_created_by_foreign',
+      columns: [t.created_by],
+      foreignColumns: [users.id],
+    }).onDelete('set null'),
+    uniqueIndex('student_invites_token_hash_unique').on(t.token_hash),
+    uniqueIndex('student_invites_live_user_unique')
+      .on(t.user_id)
+      .where(sql`${t.used_at} is null and ${t.revoked_at} is null`),
+  ],
+);
+
+// not in legacy (2026-12-05): a parent contact a student added during onboarding, for the
+// school to link (one pending request per student; a new one replaces it).
+export const parent_contact_requests = pgTable(
+  'parent_contact_requests',
+  {
+    id: bigint('id', { mode: 'bigint' })
+      .primaryKey()
+      .generatedByDefaultAsIdentity(),
+    student_id: bigint('student_id', { mode: 'bigint' }).notNull(),
+    name: text('name').notNull(),
+    phone: text('phone'),
+    email: text('email'),
+    relation: text('relation'),
+    /** pending | linked | dismissed */
+    status: text('status').notNull().default('pending'),
+    handled_by: bigint('handled_by', { mode: 'bigint' }),
+    created_at: timestamp('created_at', {
+      mode: 'date',
+      precision: 3,
+    }).notNull(),
+    updated_at: timestamp('updated_at', {
+      mode: 'date',
+      precision: 3,
+    }).notNull(),
+  },
+  (t) => [
+    foreignKey({
+      name: 'parent_contact_requests_student_id_foreign',
+      columns: [t.student_id],
+      foreignColumns: [users.id],
+    }).onDelete('cascade'),
+    foreignKey({
+      name: 'parent_contact_requests_handled_by_foreign',
+      columns: [t.handled_by],
+      foreignColumns: [users.id],
+    }).onDelete('set null'),
+    uniqueIndex('parent_contact_requests_pending_unique')
+      .on(t.student_id)
+      .where(sql`${t.status} = 'pending'`),
+  ],
+);

@@ -230,7 +230,8 @@ describe('Payment verification (e2e)', () => {
     );
     expect(after.meta.pending_order_id).toBeUndefined();
     expect(await db.$count(invoices, gt(invoices.id, maxInvoice))).toBe(1);
-    await post(`/billing/checkout/${id}/complete`, body).expect(422);
+    // 2026-12-05: a replay of the paid order shows the same invoice; nothing is issued or extended again.
+    await post(`/billing/checkout/${id}/complete`, body).expect(200);
     expect(await db.$count(invoices, gt(invoices.id, maxInvoice))).toBe(1);
   });
 
@@ -253,10 +254,10 @@ describe('Payment verification (e2e)', () => {
       post(`/billing/checkout/${id}/complete`, body),
       post(`/billing/checkout/${id}/complete`, body),
     ]);
-    expect(results.map((r) => r.status).sort()).toEqual([200, 422]);
-    expect(results.find((r) => r.status === 422)?.body.code).toBe(
-      'payment_unverified',
-    );
+    // One completes it; the other is refused while it races, or shows the same invoice once it is paid.
+    expect(results.some((r) => r.status === 200)).toBe(true);
+    for (const r of results)
+      if (r.status !== 200) expect(r.body.code).toBe('payment_unverified');
     expect(await db.$count(invoices, gt(invoices.id, maxInvoice))).toBe(
       before + 1,
     );

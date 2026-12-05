@@ -9,7 +9,7 @@ import {
   Query,
   Res,
 } from '@nestjs/common';
-import { and, asc, desc, eq, isNull } from 'drizzle-orm';
+import { and, asc, desc, eq } from 'drizzle-orm';
 import type { Response } from 'express';
 import {
   CurrentUser,
@@ -18,22 +18,22 @@ import {
 } from '../common/decorators/auth.decorators';
 import { ApiException } from '../common/http/api.exception';
 import { ok } from '../common/http/api-response';
-import { dirtyFields, toModel } from '../common/http/eloquent';
+import { toModel } from '../common/http/eloquent';
 import {
-  dateString,
   forbidden,
   modelNotFound,
   phpJsonDecode,
   phpJsonEncode,
-  phpRound,
   routeId,
   sameJson,
 } from '../common/http/laravel';
 import { laravelValidate } from '../common/http/laravel-validator';
+import { RateLimit } from '../common/decorators/rate-limit';
 import { Role } from '../common/roles';
 import { DB, type Db } from '../db/db';
 import {
   invoices as invoicesTable,
+  payments as paymentsTable,
   plans as plansTable,
   subscriptions as subscriptionsTable,
 } from '../db/schema';
@@ -42,18 +42,22 @@ import { StorageService } from '../storage/storage.service';
 import {
   CYCLES,
   INDIVIDUAL_PLANS,
-  TAX_RATE_BPS,
+  gstOn,
   USER_MORPH,
   periodEnd,
   pricePaiseFor,
 } from './billing.constants';
 import { BillingService, daysRemaining, isInTrial } from './billing.service';
 import { InvoiceService } from './invoice.service';
+import { verifyInvoiceLink } from './invoice-link';
+import {
+  IndividualPayments,
+  dateOnly,
+  orderBps,
+  totalFor,
+} from './individual-payments';
 
 type Data = Record<string, unknown>;
-
-/** `Y-m-d` date as the Date Drizzle reads back from a DATE column. */
-const dateOnly = (d: Date) => new Date(`${dateString(d)}T00:00:00Z`);
 
 /** `$request->boolean($key)`: filter_var(FILTER_VALIDATE_BOOLEAN). */
 const filterBool = (v: unknown) =>
@@ -73,6 +77,7 @@ export class CheckoutController {
     @Inject(DB) private readonly db: Db,
     private readonly billing: BillingService,
     private readonly invoices: InvoiceService,
+    private readonly individual: IndividualPayments,
     private readonly storage: StorageService,
   ) {}
 
@@ -170,6 +175,12 @@ export class CheckoutController {
       })
       .returning();
 
+    // not in legacy (2026-12-05): demo activations are on the payment status dashboard too.
+    await this.individual.recordPaid(sub, key, plan[cycle] * 100, {
+      gateway: 'demo',
+      orderId: null,
+      paymentId: null,
+    });
     let msg = `✅ ${plan.name} (${cycle}) active.`;
     if (!gateway.isConfigured()) {
       msg +=
@@ -193,7 +204,7 @@ export class CheckoutController {
         ? cycleParam
         : ((meta?.cycle as string | undefined) ?? 'monthly');
 
-    const plan = await this.planFor(sub);
+    const plan = await this.individual.planFor(sub);
     if (!plan) {
       // Legacy redirects to /pricing with this error.
       throw new ApiException(
@@ -204,12 +215,14 @@ export class CheckoutController {
     }
 
     const amount = pricePaiseFor(plan, cycle);
-    const tax = phpRound((amount * TAX_RATE_BPS) / 10000);
+    // not in legacy (2026-12-05): the GST rate is set in Web Studio → Billing.
+    const bps = await this.billing.gstBps('individual');
+    const tax = gstOn(amount, bps);
     const gateway = await this.billing.razorpay();
     const configured = gateway.isConfigured();
     if (!configured) await this.billing.assertDemoBilling(); // security: not in legacy
     const orderId = configured
-      ? await this.pendingOrder(sub, cycle, amount + tax)
+      ? await this.pendingOrder(sub, plan.key, cycle, amount + tax, bps)
       : null;
     return ok({
       subscription: toModel('subscriptions', sub),
@@ -218,7 +231,7 @@ export class CheckoutController {
       amount_paise: amount,
       tax_paise: tax,
       total_paise: amount + tax,
-      tax_rate_pct: TAX_RATE_BPS / 100,
+      tax_rate_pct: bps / 100,
       gateway: gateway.name(),
       demo_mode: !configured,
       // The public key the Razorpay checkout script needs (legacy prints it in the page).
@@ -252,82 +265,82 @@ export class CheckoutController {
       razorpay_signature: ['nullable', 'string', 'max:255'],
     });
 
-    const plan = await this.planFor(sub);
+    const plan = await this.individual.planFor(sub);
     if (!plan) {
       throw new ApiException('No plan attached to this subscription.', 422);
     }
 
+    // not in legacy (2026-12-05): the webhook may have completed this order already (the student
+    // paid, Razorpay told us first). The browser's own, correctly signed completion then shows the
+    // same invoice instead of "could not be verified"; nothing is activated twice.
+    const done = await this.alreadyPaid(user, data);
+    if (done)
+      return ok(
+        toModel('invoices', done),
+        `Payment successful · Invoice ${done.number} emailed.`,
+      );
+
     const cycle = data.cycle as string;
     const input = (body && typeof body === 'object' ? body : {}) as Data;
-    const now = new Date();
-    const oldMeta = phpJsonDecode(sub.meta ?? 'null');
+    const decoded = phpJsonDecode(sub.meta ?? 'null');
     const previous = (
-      oldMeta && typeof oldMeta === 'object' ? oldMeta : {}
+      decoded && typeof decoded === 'object' ? decoded : {}
     ) as Data;
-    const amount = pricePaiseFor(plan, cycle);
-    const total = amount + phpRound((amount * TAX_RATE_BPS) / 10000);
-    const verified = await this.verifyPayment(previous, cycle, total, data);
-    // A paid order can't be used again.
-    const kept = { ...previous };
-    for (const k of [
-      'pending_order_id',
-      'pending_cycle',
-      'pending_amount_paise',
-    ])
-      delete kept[k];
-    const meta = phpJsonEncode({
-      ...(verified ? kept : previous),
+    // The rate the order was created with; demo mode has no order: today's rate.
+    const razorpayOn = (await this.billing.razorpay()).isConfigured();
+    const bps = razorpayOn
+      ? orderBps(previous)
+      : await this.billing.gstBps('individual');
+    const verified = await this.verifyPayment(
+      previous,
       cycle,
-      gateway: 'razorpay',
-      razorpay_payment_id: data.razorpay_payment_id ?? null,
-      razorpay_order_id: data.razorpay_order_id ?? null,
-      paid_via: verified
-        ? 'razorpay_handler'
-        : ('demo' in input ? filterBool(input.demo) : true)
-          ? 'demo'
-          : 'razorpay_handler',
+      totalFor(plan, cycle, bps),
+      data,
+    );
+    const invoice = await this.individual.activate(sub, plan, cycle, user, {
+      verified,
+      demo: 'demo' in input ? filterBool(input.demo) : true,
+      data,
+      bps,
     });
-    const changed: Data = dirtyFields(sub, {
-      plan: plan.key,
-      status: 'active',
-      trial_ends_at: null,
-      current_period_start: dateOnly(now),
-      current_period_end: dateOnly(periodEnd(cycle, now)),
-    });
-    if (!sameJson(sub.meta, meta)) changed.meta = meta;
-    if (Object.keys(changed).length) {
-      // security: not in legacy: a verified payment is applied once. The update only
-      // matches while the meta read above (with the pending order) is unchanged, so of
-      // two concurrent completes one gets nothing back and no second invoice is issued.
-      const updated = await this.db
-        .update(subscriptionsTable)
-        .set({ ...changed, updated_at: now })
-        .where(
-          and(
-            eq(subscriptionsTable.id, sub.id),
-            verified
-              ? sub.meta === null
-                ? isNull(subscriptionsTable.meta)
-                : eq(subscriptionsTable.meta, sub.meta)
-              : undefined,
-          ),
-        )
-        .returning({ id: subscriptionsTable.id });
-      if (!updated.length) {
-        throw new ApiException(
-          'Payment could not be verified.',
-          422,
-          'payment_unverified',
-        );
-      }
-    }
-    const active = { ...sub, ...changed };
-
-    const issued = await this.invoices.issue(active, plan, cycle, user);
-    const invoice = await this.invoices.markPaid(issued);
     return ok(
       toModel('invoices', invoice),
       `Payment successful · Invoice ${invoice.number} emailed.`,
+    );
+  }
+
+  /** The invoice of an order of this student that is already paid, when Razorpay's signature for it checks out. */
+  private async alreadyPaid(user: users, data: Data) {
+    const orderId = data.razorpay_order_id;
+    const paymentId = data.razorpay_payment_id;
+    const signature = data.razorpay_signature;
+    if (
+      typeof orderId !== 'string' ||
+      typeof paymentId !== 'string' ||
+      typeof signature !== 'string'
+    )
+      return null;
+    const razorpay = await this.billing.razorpay();
+    if (
+      !razorpay.isConfigured() ||
+      !razorpay.verifyPaymentSignature(orderId, paymentId, signature)
+    )
+      return null;
+    const paid = await this.db.query.payments.findFirst({
+      where: and(
+        eq(paymentsTable.gateway_order_id, orderId),
+        eq(paymentsTable.user_id, user.id),
+        eq(paymentsTable.status, 'paid'),
+      ),
+    });
+    if (!paid) return null;
+    return (
+      (await this.db.query.invoices.findFirst({
+        where: and(
+          eq(invoicesTable.payment_id, paid.id),
+          eq(invoicesTable.user_id, user.id),
+        ),
+      })) ?? null
     );
   }
 
@@ -340,6 +353,38 @@ export class CheckoutController {
       orderBy: [desc(invoicesTable.id)],
     });
     return ok(rows.map((r) => toModel('invoices', r)));
+  }
+
+  /**
+   * not in legacy (2026-12-05): the invoice PDF by a signed, time-limited link
+   * (invoice-link.ts), for the WhatsApp message. Any failure is the same 404.
+   */
+  @Public()
+  @Get('public/invoices/:public/pdf')
+  @RateLimit(30)
+  async publicPdf(
+    @Param('public') publicId: string,
+    @Query('exp') exp: unknown,
+    @Query('sig') sig: unknown,
+    @Res() res: Response,
+  ) {
+    const invoice = verifyInvoiceLink(publicId, exp, sig)
+      ? await this.db.query.invoices.findFirst({
+          where: and(
+            eq(invoicesTable.public_id, publicId),
+            eq(invoicesTable.status, 'paid'),
+          ),
+        })
+      : null;
+    const bytes = invoice ? await this.invoices.pdfBytes(invoice) : null;
+    if (!invoice || !bytes)
+      throw new ApiException('This link is invalid or has expired.', 404);
+    res
+      .status(200)
+      .type('application/pdf')
+      .attachment(`${invoice.number}.pdf`)
+      .setHeader('Cache-Control', 'private, no-store')
+      .send(bytes);
   }
 
   /** CheckoutController::success: the paid invoice. */
@@ -410,6 +455,13 @@ export class CheckoutController {
       totalPaise === meta.pending_amount_paise &&
       razorpay.verifyPaymentSignature(orderId, paymentId, signature);
     if (!ok) {
+      // not in legacy (2026-12-05): the failed attempt shows on the payment status dashboard.
+      // Only this checkout's own order: a posted order id must not fail someone else's.
+      if (typeof meta.pending_order_id === 'string')
+        await this.individual.fail(
+          meta.pending_order_id,
+          'Payment could not be verified (signature mismatch)',
+        );
       throw new ApiException(
         'Payment could not be verified.',
         422,
@@ -425,8 +477,10 @@ export class CheckoutController {
    */
   private async pendingOrder(
     sub: subscriptions,
+    planKey: string,
     cycle: string,
     totalPaise: number,
+    bps: number,
   ) {
     const decoded = phpJsonDecode(sub.meta ?? 'null');
     const meta = (
@@ -435,8 +489,16 @@ export class CheckoutController {
     if (
       typeof meta.pending_order_id === 'string' &&
       meta.pending_cycle === cycle &&
-      meta.pending_amount_paise === totalPaise
+      meta.pending_amount_paise === totalPaise &&
+      orderBps(meta) === bps
     ) {
+      // not in legacy (2026-12-05): orders from before the ledger get their row now.
+      await this.individual.recordOrder(
+        sub,
+        planKey,
+        meta.pending_order_id,
+        totalPaise,
+      );
       return meta.pending_order_id;
     }
     const order = await (
@@ -453,10 +515,13 @@ export class CheckoutController {
           pending_order_id: order.id,
           pending_cycle: cycle,
           pending_amount_paise: totalPaise,
+          pending_tax_bps: bps, // not in legacy (2026-12-05): kept for verify and the invoice
         }),
         updated_at: new Date(),
       })
       .where(eq(subscriptionsTable.id, sub.id));
+    // not in legacy (2026-12-05): the order is a pending payment until it is verified or fails.
+    await this.individual.recordOrder(sub, planKey, order.id, totalPaise);
     return order.id;
   }
 
@@ -523,18 +588,5 @@ export class CheckoutController {
     if (!invoice) throw modelNotFound('Invoice', id);
     if (invoice.user_id !== user.id) throw forbidden();
     return invoice;
-  }
-
-  /** CheckoutController::planFor: the selected (or current) plan; none for trials. */
-  private async planFor(sub: subscriptions) {
-    const meta = phpJsonDecode(sub.meta ?? 'null') as Data | null;
-    const key = (meta?.selected_plan as string | null | undefined) ?? sub.plan;
-    if (!key || key === 'trial') return null;
-    return (
-      (await this.db.query.plans.findFirst({
-        where: eq(plansTable.key, String(key)),
-        orderBy: [asc(plansTable.id)],
-      })) ?? null
-    );
   }
 }

@@ -66,6 +66,8 @@ export const RoleGroups = {
   settings: [Role.SuperAdmin, Role.CmsManager, Role.Accounts, Role.Seo],
   /** Bodhira Direct (individual) students: add them, link their parents. */
   direct: [Role.SuperAdmin, Role.Sales, Role.Accounts],
+  /** not in legacy (2026-12-05): the app-link referral report. */
+  referrals: [Role.SuperAdmin, Role.Sales],
   /** /admin/*: the institution's admin and a branch manager (scoped to the branch). */
   institutionStaff: [Role.Admin, Role.BranchManager],
 };

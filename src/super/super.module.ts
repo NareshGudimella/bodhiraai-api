@@ -8,7 +8,13 @@ import { VideoModule } from '../video/video.module';
 import { CatalogueController } from './catalogue.controller';
 import { ImpersonationController } from './impersonation.controller';
 import { IntegrationsController } from './integrations.controller';
+import {
+  AuditLogsController,
+  LoginActivityController,
+} from './login-activity.controller';
 import { MailSettingsController } from './mail-settings.controller';
+import { PaymentStatusController } from './payment-status.controller';
+import { ReferralsController } from './referrals.controller';
 import { SchoolBranchesController } from './school-branches.controller';
 import { SchoolAdminsController } from './school-admins.controller';
 import { SchoolAdminsService } from './school-admins.service';
@@ -34,8 +40,12 @@ import { VideoProcessingController } from './video-processing.controller';
     ImpersonationController,
     SchoolAdminsController,
     SchoolBranchesController,
+    ReferralsController,
+    PaymentStatusController,
     StaffController,
     VideoProcessingController,
+    LoginActivityController,
+    AuditLogsController,
   ],
   providers: [SuperService, SchoolAdminsService],
 })

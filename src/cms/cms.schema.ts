@@ -21,9 +21,17 @@ export const SETTING_OVERRIDES: Record<string, string[]> = {
   'contact.email': ['nullable', 'email', 'max:190'],
   'grievance.email': ['nullable', 'email', 'max:190'],
   'billing.email': ['nullable', 'email', 'max:190'],
+  // not in legacy (2026-12-05): GST rates in whole percent (India's slabs top out at 40 %).
+  'billing.gst_individual_pct': ['nullable', 'integer', 'min:0', 'max:40'],
+  'billing.gst_school_pct': ['nullable', 'integer', 'min:0', 'max:40'],
   'contact.phone': ['nullable', 'string', 'max:40'],
   'contact.whatsapp': ['nullable', 'string', 'max:40'],
   'grievance.phone': ['nullable', 'string', 'max:40'],
+  // not in legacy (2026-12-05): store listings for /get-app, https only.
+  'app.android_url': ['nullable', 'url', 'regex:#^https://#i', 'max:255'],
+  'app.ios_url': ['nullable', 'url', 'regex:#^https://#i', 'max:255'],
+  // not in legacy (2026-12-05): the D&B D-U-N-S® Registered profile link (seal and QR open it).
+  'dnb.profile_url': ['nullable', 'url', 'regex:#^https://#i', 'max:500'],
   'home.video_url': ['nullable', 'string', 'max:500'],
   'theme.radius': ['nullable', 'integer', 'min:0', 'max:64'],
   'theme.mode': ['nullable', 'string', 'max:20'],
@@ -98,7 +106,21 @@ export const SETTINGS_SCHEMA: Record<
   billing: {
     label: 'Billing',
     icon: 'fa-receipt',
-    fields: [{ key: 'email', label: 'Refunds & billing email', type: 'text' }],
+    fields: [
+      { key: 'email', label: 'Refunds & billing email', type: 'text' },
+      // not in legacy (2026-12-05): empty = the default (18 % students, 0 % schools).
+      // text, not number: a blank number saves as 0 (legacy cast), a blank text keeps the default.
+      {
+        key: 'gst_individual_pct',
+        label: 'GST on student plans (%) — blank = 18',
+        type: 'text',
+      },
+      {
+        key: 'gst_school_pct',
+        label: 'GST on school plans (%) — blank = 0',
+        type: 'text',
+      },
+    ],
   },
   seo: {
     label: 'SEO & Analytics',
@@ -122,6 +144,42 @@ export const SETTINGS_SCHEMA: Record<
     label: 'Home page',
     icon: 'fa-circle-play',
     fields: [{ key: 'video_url', label: 'Homepage video URL', type: 'text' }],
+  },
+  // Not in legacy (2026-12-05): store listings the public /get-app link redirects to.
+  app: {
+    label: 'Mobile app',
+    icon: 'fa-mobile-alt',
+    fields: [
+      { key: 'android_url', label: 'Google Play listing URL', type: 'text' },
+      { key: 'ios_url', label: 'App Store listing URL', type: 'text' },
+    ],
+  },
+  // not in legacy (2026-12-05): Dun & Bradstreet D-U-N-S® Registered seal in the site footer.
+  dnb: {
+    label: 'D&B D-U-N-S® seal',
+    icon: 'fa-certificate',
+    fields: [
+      {
+        key: 'enabled',
+        label: 'Show the seal in the website footer',
+        type: 'boolean',
+      },
+      {
+        key: 'profile_url',
+        label: 'D-U-N-S® profile link (from D&B)',
+        type: 'text',
+      },
+      {
+        key: 'seal_image',
+        label: 'Seal image (Image for Signature)',
+        type: 'image',
+      },
+      {
+        key: 'qr_image',
+        label: 'QR code (for marketing collaterals)',
+        type: 'image',
+      },
+    ],
   },
   footer: {
     label: 'Footer',

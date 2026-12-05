@@ -62,6 +62,7 @@ export type sessions = typeof s.sessions.$inferSelect;
 export type site_settings = typeof s.site_settings.$inferSelect;
 export type social_links = typeof s.social_links.$inferSelect;
 export type student_enquiries = typeof s.student_enquiries.$inferSelect;
+export type study_notes = typeof s.study_notes.$inferSelect;
 export type subjects = typeof s.subjects.$inferSelect;
 export type subscriptions = typeof s.subscriptions.$inferSelect;
 export type boards = typeof s.boards.$inferSelect;
@@ -75,3 +76,6 @@ export type otp_attempts = typeof s.otp_attempts.$inferSelect;
 export type mail_settings = typeof s.mail_settings.$inferSelect;
 export type integration_settings = typeof s.integration_settings.$inferSelect;
 export type video_sessions = typeof s.video_sessions.$inferSelect;
+export type student_invites = typeof s.student_invites.$inferSelect;
+export type parent_contact_requests =
+  typeof s.parent_contact_requests.$inferSelect;

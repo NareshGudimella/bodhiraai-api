@@ -793,8 +793,8 @@ export class SuperService {
       }>(sql`
       with m as (select to_char(date_trunc('month', now()) - (i || ' month')::interval, 'YYYY-MM') as month from generate_series(0, 11) as i)
       select m.month,
-             coalesce((select sum(p.amount_paise) from payments as p where p.status in ('paid', 'captured', 'success') and to_char(p.created_at, 'YYYY-MM') = m.month), 0)::text as institutions,
-             coalesce((select sum(v.total_paise) from invoices as v where v.status = 'paid' and to_char(coalesce(v.paid_at, v.created_at), 'YYYY-MM') = m.month), 0)::text as individuals
+             coalesce((select sum(p.amount_paise) from payments as p where p.kind = 'school' and p.status in ('paid', 'captured', 'success') and to_char(p.created_at, 'YYYY-MM') = m.month), 0)::text as institutions,
+             coalesce((select sum(v.total_paise) from invoices as v where v.user_id is not null and v.status = 'paid' and to_char(coalesce(v.paid_at, v.created_at), 'YYYY-MM') = m.month), 0)::text as individuals
         from m order by m.month`)
     ).rows;
     return {

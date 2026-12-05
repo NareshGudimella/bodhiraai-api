@@ -148,6 +148,69 @@
       "when": 1795962891549,
       "tag": "0020_refresh_sessions",
       "breakpoints": true
+    },
+    {
+      "idx": 21,
+      "version": "7",
+      "when": 1796465301541,
+      "tag": "0021_magenta_the_fallen",
+      "breakpoints": true
+    },
+    {
+      "idx": 22,
+      "version": "7",
+      "when": 1796472301168,
+      "tag": "0022_bumpy_ben_grimm",
+      "breakpoints": true
+    },
+    {
+      "idx": 23,
+      "version": "7",
+      "when": 1796477419219,
+      "tag": "0023_sparkling_stephen_strange",
+      "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "7",
+      "when": 1796478756341,
+      "tag": "0024_fat_the_anarchist",
+      "breakpoints": true
+    },
+    {
+      "idx": 25,
+      "version": "7",
+      "when": 1796478827734,
+      "tag": "0025_red_firebird",
+      "breakpoints": true
+    },
+    {
+      "idx": 26,
+      "version": "7",
+      "when": 1796478858775,
+      "tag": "0026_chief_cardiac",
+      "breakpoints": true
+    },
+    {
+      "idx": 27,
+      "version": "7",
+      "when": 1796478876582,
+      "tag": "0027_real_vengeance",
+      "breakpoints": true
+    },
+    {
+      "idx": 28,
+      "version": "7",
+      "when": 1796478884230,
+      "tag": "0028_robust_ego",
+      "breakpoints": true
+    },
+    {
+      "idx": 29,
+      "version": "7",
+      "when": 1796481498009,
+      "tag": "0029_payment_gst",
+      "breakpoints": true
     }
   ]
 }

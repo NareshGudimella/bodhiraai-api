@@ -59,6 +59,8 @@ export function envSettings(): Record<Provider | 'mail', Values> {
       sender_id: e('MSG91_SENDER_ID'),
       template_id: e('MSG91_TEMPLATE_ID'),
     },
+    // Set in the panel only: legacy had no WhatsApp (2026-12-05).
+    whatsapp: {},
     payments: {
       // Legacy: BILLING_GATEWAY, default razorpay; no keys at all = demo mode.
       gateway:

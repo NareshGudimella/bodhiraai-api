@@ -460,7 +460,12 @@ describe('School admin and super admin (e2e)', () => {
     ).body.data as { id: number }[];
     expect(inYear.map((u) => u.id).sort()).toEqual(
       all
-        .filter((u) => u.classes.some((c) => c.academic_year === year))
+        // 2026-12-05: a student in no class yet shows under every year.
+        .filter(
+          (u) =>
+            !u.classes.length ||
+            u.classes.some((c) => c.academic_year === year),
+        )
         .map((u) => u.id)
         .sort(),
     );
@@ -469,8 +474,8 @@ describe('School admin and super admin (e2e)', () => {
         'admin',
         '/admin/users?role=student&academic_year=1999-00',
       ).expect(200)
-    ).body.data;
-    expect(none).toHaveLength(0);
+    ).body.data as { classes: unknown[] }[];
+    expect(none.every((u) => !u.classes.length)).toBe(true);
     await get('admin', '/admin/users?academic_year=2026').expect(422);
   });
 
@@ -717,7 +722,7 @@ describe('School admin and super admin (e2e)', () => {
     expect(body.data.database.tables.length).toBeGreaterThan(0);
     expect(
       body.data.integrations.map((i: { provider: string }) => i.provider),
-    ).toEqual(['storage', 'sms', 'payments', 'ai']);
+    ).toEqual(['storage', 'sms', 'whatsapp', 'payments', 'ai']);
     expect(JSON.stringify(body.data)).not.toMatch(/secret|password|api_key/i);
   });
 

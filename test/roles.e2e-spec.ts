@@ -620,6 +620,7 @@ describe('Roles, institutions and branches (e2e)', () => {
 
   describe('branches and branch managers', () => {
     let school: School;
+    let foreign: School;
     let b1: number;
     let b2: number;
     let b2Student: number;
@@ -630,24 +631,24 @@ describe('Roles, institutions and branches (e2e)', () => {
     beforeAll(async () => {
       school = await mkSchool('Multi', { max_branches: 2 });
       await mkUser('inst', 'admin', school.id);
-      await mkUser('foreignAdmin', 'admin', (await mkSchool('Other')).id);
+      foreign = await mkSchool('Other');
+      await mkUser('foreignAdmin', 'admin', foreign.id);
     });
 
-    it('enforces max_branches for the admin (422 above) and not for Direct', async () => {
-      const first = await post('inst', '/admin/branches', {
+    // not in legacy (2026-12-05): only the Super Admin creates and deletes branches.
+    it('enforces max_branches for the Super Admin (422 above) and not for Direct', async () => {
+      const sb = `/super/schools/${school.id}/branches`;
+      await post('inst', '/admin/branches', { name: 'North' }).expect(403);
+      const first = await post('super', sb, {
         name: 'North',
         code: 'N',
       }).expect(201);
       b1 = idOf(first.body);
-      const second = await post('inst', '/admin/branches', {
-        name: 'South',
-      }).expect(201);
+      const second = await post('super', sb, { name: 'South' }).expect(201);
       b2 = idOf(second.body);
-      const third = await post('inst', '/admin/branches', {
-        name: 'East',
-      }).expect(422);
+      const third = await post('super', sb, { name: 'East' }).expect(422);
       expect(third.body.errors.name[0]).toMatch(/Branch limit reached \(2\)/);
-      await post('inst', '/admin/branches', { name: 'north' }).expect(422); // duplicate (citext)
+      await post('super', sb, { name: 'north' }).expect(422); // duplicate (citext)
 
       const list = await get('inst', '/admin/branches').expect(200);
       expect(list.body.data.max_branches).toBe(2);
@@ -672,16 +673,21 @@ describe('Roles, institutions and branches (e2e)', () => {
         name: school.name,
         max_branches: 3,
       }).expect(200);
-      const east = await post(
-        'accounts',
-        `/super/schools/${school.id}/branches`,
-        { name: 'East' },
-      ).expect(201);
+      await post('accounts', `/super/schools/${school.id}/branches`, {
+        name: 'East',
+      }).expect(403);
+      const east = await post('super', `/super/schools/${school.id}/branches`, {
+        name: 'East',
+      }).expect(201);
       await get('sales', `/super/schools/${school.id}/branches`).expect(404); // not created by sales
       await post('inst', `/admin/branches/${idOf(east.body)}/toggle`).expect(
         200,
       );
-      await del('inst', `/admin/branches/${idOf(east.body)}`).expect(200);
+      await del('inst', `/admin/branches/${idOf(east.body)}`).expect(403);
+      await del(
+        'super',
+        `/super/schools/${school.id}/branches/${idOf(east.body)}`,
+      ).expect(200);
 
       const direct = await db.query.schools.findFirst({
         where: eq(schools.is_direct, true),
@@ -716,9 +722,11 @@ describe('Roles, institutions and branches (e2e)', () => {
         password: PASSWORD,
         email: email('teacher-any'),
       }).expect(201); // a teacher may have no branch
-      const otherBranch = await post('foreignAdmin', '/admin/branches', {
-        name: 'Elsewhere',
-      }).expect(201);
+      const otherBranch = await post(
+        'super',
+        `/super/schools/${foreign.id}/branches`,
+        { name: 'Elsewhere' },
+      ).expect(201);
       const bad = await post('inst', '/admin/users', {
         name: 'Bad',
         role: 'student',
@@ -905,7 +913,11 @@ describe('Roles, institutions and branches (e2e)', () => {
     });
 
     it('keeps deleting a branch safe while it has users', async () => {
-      const res = await del('inst', `/admin/branches/${b1}`).expect(422);
+      await del('inst', `/admin/branches/${b1}`).expect(403);
+      const res = await del(
+        'super',
+        `/super/schools/${school.id}/branches/${b1}`,
+      ).expect(422);
       expect(res.body.errors.branch).toBeDefined();
     });
   });

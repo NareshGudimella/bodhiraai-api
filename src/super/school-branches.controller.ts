@@ -12,7 +12,7 @@ import {
 import { CurrentUser, Roles } from '../common/decorators/auth.decorators';
 import { ok } from '../common/http/api-response';
 import { laravelValidate } from '../common/http/laravel-validator';
-import { RoleGroups } from '../common/roles';
+import { Role, RoleGroups } from '../common/roles';
 import { DB, type Db } from '../db/db';
 import type { users } from '../db/types';
 import {
@@ -45,6 +45,8 @@ export class SchoolBranchesController {
     });
   }
 
+  /** not in legacy (2026-12-05): only the Super Admin creates and deletes branches. */
+  @Roles(Role.SuperAdmin)
   @Post()
   async create(
     @CurrentUser() user: users,
@@ -99,6 +101,7 @@ export class SchoolBranchesController {
     return ok({ status: b.status }, 'Branch status toggled.');
   }
 
+  @Roles(Role.SuperAdmin)
   @Delete(':branch')
   async remove(
     @CurrentUser() user: users,

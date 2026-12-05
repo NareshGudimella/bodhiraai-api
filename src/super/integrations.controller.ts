@@ -30,6 +30,7 @@ import {
   secretFields,
   type Provider,
 } from '../integrations/integrations';
+import { CmWhatsappClient } from '../integrations/cm-whatsapp.client';
 import { Msg91Client } from '../integrations/msg91.client';
 import { MailKeyError } from '../mail/mail-crypto';
 import { StorageService } from '../storage/storage.service';
@@ -56,6 +57,7 @@ export class IntegrationsController {
     private readonly audit: AuditService,
     private readonly storage: StorageService,
     private readonly sms: Msg91Client,
+    private readonly whatsapp: CmWhatsappClient,
     private readonly claude: ClaudeClient,
     @Inject(DB) private readonly db: Db,
   ) {}
@@ -100,6 +102,17 @@ export class IntegrationsController {
       throw ValidationFailed.field(
         'auth_key',
         'The auth key field is required when SMS is enabled.',
+      );
+
+    if (
+      p === 'whatsapp' &&
+      ['1', 1, true].includes(data.enabled as never) &&
+      !data.api_key &&
+      !(await this.settings.view('whatsapp')).secrets.api_key
+    )
+      throw ValidationFailed.field(
+        'api_key',
+        'The API key field is required when WhatsApp is enabled.',
       );
 
     let changed: string[];
@@ -160,7 +173,7 @@ export class IntegrationsController {
   ) {
     const p = provider(raw);
     const phone =
-      p === 'sms'
+      p === 'sms' || p === 'whatsapp'
         ? ((
             await laravelValidate(this.db, body ?? {}, {
               phone: ['required', 'string', 'regex:/^\\+?[0-9]{10,15}$/'],
@@ -194,6 +207,20 @@ export class IntegrationsController {
           throw new Error('The auth key and template ID must be saved first.');
         await this.sms.sendOtp(cfg, phone, '123456');
         return `Test SMS sent to ${phone} (code 123456).`;
+      }
+      case 'whatsapp': {
+        const cfg = await this.settings.get('whatsapp');
+        if (!cfg.api_key || !cfg.namespace)
+          throw new Error('The API key and namespace must be saved first.');
+        // A template reaches anyone; free text only someone who wrote in the last 24 hours.
+        const ref = cfg.test_template
+          ? await this.whatsapp.sendTemplate(cfg, phone, cfg.test_template)
+          : await this.whatsapp.sendText(
+              cfg,
+              phone,
+              'Test message from Bodhira AI: WhatsApp is connected.',
+            );
+        return `Test WhatsApp ${cfg.test_template ? `template "${cfg.test_template}"` : 'text'} accepted for ${phone}${ref ? ` (reference ${ref})` : ''}.`;
       }
       case 'payments':
         return `Keys accepted: ${(await testGatewayKeys(await this.settings.get('payments'))).join(', ')}.`;

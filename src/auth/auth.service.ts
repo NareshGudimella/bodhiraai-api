@@ -4,9 +4,10 @@ import {
   normalizePhone,
 } from '../common/http/rules';
 import { Inject, Injectable, Logger } from '@nestjs/common';
+import { referralCode } from '../common/referral';
 import { seatsUsed } from '../common/seats';
 import { randomInt } from 'node:crypto';
-import { and, asc, eq, sql } from 'drizzle-orm';
+import { and, asc, eq, isNull, sql } from 'drizzle-orm';
 import { isDevelopment, otpDelivery } from '../config/env';
 import { Msg91Client } from '../integrations/msg91.client';
 import type { SmsConfig } from '../integrations/integrations';
@@ -19,6 +20,7 @@ import { DB, type Db } from '../db/db';
 import { directSchoolId } from '../common/direct-school';
 import {
   otp_attempts,
+  parent_student,
   schools,
   boards as boardsTable,
   syllabi,
@@ -66,11 +68,18 @@ const INACTIVE_MESSAGES: Record<string, string> = {
 
 /** The 403 for a user whose status isn't `active` (password login, OTP, handoff). */
 export const accountInactive = (status: string) =>
-  new ApiException(
-    INACTIVE_MESSAGES[status] ?? DEFAULT_INACTIVE,
-    403,
-    'account_inactive',
-  );
+  status === 'invited'
+    ? // not in legacy (2026-12-05): an admin-added student who hasn't opened the invite yet.
+      new ApiException(
+        "Your account isn't set up yet. Open the invite link we sent you, or ask your school to send a new one.",
+        403,
+        'account_invited',
+      )
+    : new ApiException(
+        INACTIVE_MESSAGES[status] ?? DEFAULT_INACTIVE,
+        403,
+        'account_inactive',
+      );
 
 /** A real bcrypt hash to compare against when the account doesn't exist (constant-ish login time). */
 let dummyHash: Promise<string> | null = null;
@@ -94,6 +103,21 @@ export class AuthService {
       with: { schools: true, branches: true },
     });
     if (!row) throw new Error(`No users record for id ${id}`);
+    // not in legacy (2026-12-05): a parent with no school of their own takes the school their children
+    // share, so the institute's branding reaches them (only when all linked children are in one school).
+    if (row.role === 'parent' && !row.school_id) {
+      const kids = await this.db
+        .selectDistinct({ school: usersTable.school_id })
+        .from(parent_student)
+        .innerJoin(usersTable, eq(usersTable.id, parent_student.student_id))
+        .where(eq(parent_student.parent_id, id));
+      const only = kids.length === 1 ? kids[0].school : null;
+      if (only)
+        row.schools =
+          (await this.db.query.schools.findFirst({
+            where: and(eq(schools.id, only), isNull(schools.deleted_at)),
+          })) ?? null;
+    }
     return row;
   }
 
@@ -274,6 +298,10 @@ export class AuthService {
       cycle: ['nullable', 'in:monthly,yearly'],
       accept: ['accepted'],
     });
+    // not in legacy (2026-12-05): the app/site link code; an invalid one is ignored.
+    const referral = referralCode(
+      (body as Record<string, unknown>)?.referral_code,
+    );
 
     const syllabus = await this.db.query.syllabi.findFirst({
       where: eq(syllabi.id, BigInt(String(data.syllabus_id as string))),
@@ -295,6 +323,7 @@ export class AuthService {
         syllabus_id: syllabus.id,
         grade: syllabus.grade,
         status: 'active',
+        referral_code: referral,
         created_at: now,
         updated_at: now,
       })
@@ -341,7 +370,21 @@ export class AuthService {
       dto.password,
       user ? user.password : await dummyPasswordHash(),
     );
-    if (!user || !valid) {
+    // not in legacy (2026-12-05): on a school's sign-in page, other schools' accounts fail like a wrong password.
+    const outsider =
+      !!dto.school &&
+      !(
+        user?.school_id &&
+        (await this.db.query.schools.findFirst({
+          where: and(
+            eq(schools.slug, dto.school),
+            eq(schools.id, user.school_id),
+            isNull(schools.deleted_at),
+          ),
+          columns: { id: true },
+        }))
+      );
+    if (!user || !valid || outsider) {
       throw ValidationFailed.field(
         'identifier',
         'These credentials do not match our records.',

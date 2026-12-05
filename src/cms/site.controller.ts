@@ -127,6 +127,17 @@ export class SiteController {
     });
   }
 
+  /** not in legacy (2026-12-05): the store listings the web's /get-app redirects to (null = not published yet). */
+  @Get('app-links')
+  async appLinks() {
+    const all = await this.settings.all();
+    const url = (v: unknown) => (typeof v === 'string' && v ? v : null);
+    return ok({
+      android_url: url(all['app.android_url']),
+      ios_url: url(all['app.ios_url']),
+    });
+  }
+
   /** The active team, testimonials, features and services, in sort order (the marketing pages' inline queries). */
   @Get('collections')
   async collections() {

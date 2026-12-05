@@ -12,6 +12,10 @@ import {
   users as usersTable,
 } from '../db/schema';
 import type { users } from '../db/types';
+import {
+  StudentInviteService,
+  type InviteOut,
+} from '../auth/student-invite.service';
 import { AdminService, adminClasses, isBranchManager } from './admin.service';
 
 /** One spreadsheet row, as text (blank cells are empty strings or missing). */
@@ -157,6 +161,7 @@ export class StudentImportService {
   constructor(
     @Inject(DB) private readonly db: Db,
     private readonly admin: AdminService,
+    private readonly invites: StudentInviteService,
   ) {}
 
   async check(
@@ -557,7 +562,13 @@ export class StudentImportService {
   }
 
   /** Imports the rows `check` accepts. Each row on its own: one failure doesn't undo the others. */
-  async run(actor: users, rows: ImportRow[], opts: { createClasses: boolean }) {
+  async run(
+    actor: users,
+    rows: ImportRow[],
+    // not in legacy (2026-12-05): `invite` (default true): rows without a password become invited students.
+    opts: { createClasses: boolean; invite?: boolean },
+  ) {
+    const inviteMode = opts.invite !== false;
     const { rows: checked, summary } = await this.check(actor, rows, opts);
     const classIds = new Map<string, bigint>();
     const parents = new Map<
@@ -579,6 +590,10 @@ export class StudentImportService {
         name: string;
         username: string | null;
         password: string | null;
+        /** not in legacy (2026-12-05): the invite link, for a row imported as an invited student. */
+        invite_url: string | null;
+        /** not in legacy (2026-12-05): the institute's own sign-in page (branding on), for the results CSV. */
+        login_url: string | null;
         class: string | null;
       };
       parent?: {
@@ -600,7 +615,8 @@ export class StudentImportService {
       }
       try {
         const s = c.student!;
-        const password = s.password ?? generatePassword();
+        const invited = inviteMode && !s.password;
+        const password = s.password ?? (invited ? null : generatePassword());
         const created = await this.admin.createUser(actor, {
           role: Role.Student,
           name: s.name,
@@ -608,6 +624,7 @@ export class StudentImportService {
           phone: s.phone,
           username: s.username,
           password,
+          invite: invited,
           gender: s.gender,
           dob: s.dob,
           grade: s.grade,
@@ -685,6 +702,9 @@ export class StudentImportService {
             created: p.created,
           };
         }
+        const invite: InviteOut | null = invited
+          ? await this.invites.issue(actor, created)
+          : null;
         results.push({
           row: c.row,
           ok: true,
@@ -694,6 +714,10 @@ export class StudentImportService {
             name: created.name,
             username: created.username,
             password: s.password ? null : password,
+            invite_url: invite?.url ?? null,
+            login_url: invite
+              ? invite.login_url
+              : await this.invites.loginUrl(actor),
             class: classLabel,
           },
           parent: parentOut,

@@ -242,6 +242,7 @@ export class AccountController {
       .update(usersTable)
       .set({
         password: await hashPassword(data.password as string),
+        must_change_password: false, // not in legacy (2026-12-05)
         updated_at: new Date(),
       })
       .where(eq(usersTable.id, user.id));

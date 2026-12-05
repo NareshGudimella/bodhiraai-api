@@ -14,8 +14,16 @@ import {
 } from './student-import.service';
 
 /** The request body: `{ rows: [{ name, grade, … }], create_classes?: boolean }`. */
-function parse(body: unknown): { rows: ImportRow[]; createClasses: boolean } {
-  const b = (body ?? {}) as { rows?: unknown; create_classes?: unknown };
+function parse(body: unknown): {
+  rows: ImportRow[];
+  createClasses: boolean;
+  invite: boolean;
+} {
+  const b = (body ?? {}) as {
+    rows?: unknown;
+    create_classes?: unknown;
+    invite?: unknown;
+  };
   if (!Array.isArray(b.rows) || !b.rows.length)
     throw ValidationFailed.field('rows', 'Add at least one student row.');
   if (b.rows.length > MAX_ROWS)
@@ -38,6 +46,8 @@ function parse(body: unknown): { rows: ImportRow[]; createClasses: boolean } {
       b.create_classes === true ||
       b.create_classes === 'true' ||
       b.create_classes === 1,
+    // not in legacy (2026-12-05): default true; only an explicit false generates passwords.
+    invite: ![false, 'false', 0, '0'].includes(b.invite as never),
   };
 }
 
@@ -67,8 +77,8 @@ export class StudentImportController {
     @Body() body: unknown,
     @Client() client: ClientInfo,
   ) {
-    const { rows, createClasses } = parse(body);
-    const out = await this.imports.run(user, rows, { createClasses });
+    const { rows, createClasses, invite } = parse(body);
+    const out = await this.imports.run(user, rows, { createClasses, invite });
     await this.audit.log(user, client, 'students.imported', null, {
       rows: rows.length,
       imported: out.summary.imported,

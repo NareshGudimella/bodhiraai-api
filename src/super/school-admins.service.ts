@@ -68,8 +68,11 @@ export class SchoolAdminsService {
     }
     const newPassword =
       typeof data.password === 'string' && data.password !== '';
-    if (newPassword)
+    if (newPassword) {
       fields.password = await hashPassword(data.password as string);
+      // not in legacy (2026-12-05): a password set by the Super Admin is temporary: changed at next sign-in.
+      fields.must_change_password = true;
+    }
     const [row] = await this.db
       .update(usersTable)
       .set({ ...fields, updated_at: new Date() })

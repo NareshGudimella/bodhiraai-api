@@ -18,6 +18,7 @@ import { HealthController } from './health/health.controller';
 import { JobsModule } from './jobs/jobs.service';
 import { LiveClassModule } from './live-class/live-class.module';
 import { MailModule } from './mail/mail.module';
+import { NotesModule } from './notes/notes.module';
 import { NotificationModule } from './notification/notification.module';
 import { ParentModule } from './parent/parent.module';
 import { DbModule } from './db/db.module';
@@ -28,6 +29,7 @@ import { StudentModule } from './student/student.module';
 import { TeacherModule } from './teacher/teacher.module';
 import { VideoModule } from './video/video.module';
 import { IntegrationsModule } from './integrations/integrations.module';
+import { ReportsModule } from './reports/reports.module';
 
 @Module({
   imports: [
@@ -51,6 +53,7 @@ import { IntegrationsModule } from './integrations/integrations.module';
     AiModule,
     LiveClassModule,
     TeacherModule,
+    NotesModule,
     ParentModule,
     ChatModule,
     AccountModule,
@@ -60,6 +63,7 @@ import { IntegrationsModule } from './integrations/integrations.module';
     BillingModule,
     CmsModule,
     VideoModule,
+    ReportsModule,
   ],
   controllers: [HealthController],
   providers: [

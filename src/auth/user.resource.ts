@@ -1,5 +1,6 @@
 import type { branches, schools, users } from '../db/types';
 import { roleLabel } from '../common/roles';
+import { schoolBranding } from '../common/branding';
 import { signedFileUrl } from '../storage/file-url';
 
 /** Mirrors App\Http\Resources\UserResource. */
@@ -19,6 +20,10 @@ export function userResource(
     gender: user.gender,
     dob: user.dob ? user.dob.toISOString().slice(0, 10) : null,
     status: user.status,
+    // not in legacy (2026-12-05): a student an admin added who hasn't finished onboarding.
+    onboarding_required: user.role === 'student' && user.onboarded_at === null,
+    // not in legacy (2026-12-05): staff set a temporary password; the clients show the change-password screen until it is changed.
+    must_change_password: user.must_change_password,
     // not in legacy: the branch (null = the whole institution; a branch_manager always has one).
     branch_id: user.branch_id === null ? null : Number(user.branch_id),
     ...(user.branches !== undefined && {
@@ -45,6 +50,8 @@ export function userResource(
               code: user.schools.code,
               max_branches: user.schools.max_branches, // not in legacy: multi-branch when > 1
               logo: signedFileUrl(user.schools.logo), // security: not in legacy: signed private-file link
+              // not in legacy (2026-12-05): white-label name, logo and theme, for everyone in the institute.
+              branding: schoolBranding(user.schools),
             }
           : null,
     }),

@@ -7,14 +7,27 @@ import {
   Param,
   Post,
   Query,
+  Res,
 } from '@nestjs/common';
-import { and, asc, count, countDistinct, eq, isNull } from 'drizzle-orm';
+import {
+  and,
+  asc,
+  count,
+  countDistinct,
+  desc,
+  eq,
+  inArray,
+  isNull,
+} from 'drizzle-orm';
+import type { Response } from 'express';
 import { CurrentUser, Roles } from '../common/decorators/auth.decorators';
 import { ApiException, ValidationFailed } from '../common/http/api.exception';
 import { ok } from '../common/http/api-response';
 import { dirtyFields, toModel } from '../common/http/eloquent';
 import {
   dateString,
+  forbidden,
+  iso8601,
   modelNotFound,
   phpJsonEncode,
   routeId,
@@ -26,13 +39,15 @@ import { DB, type Db } from '../db/db';
 import { assertNotDirect } from '../common/direct-school';
 import { myDesc, mySum } from '../db/helpers';
 import {
+  invoices as invoicesTable,
   payments as paymentsTable,
   schools as schoolsTable,
   users as usersTable,
 } from '../db/schema';
 import type { users } from '../db/types';
-import { PLAN_PRICING } from './billing.constants';
+import { PLAN_PRICING, gstOn } from './billing.constants';
 import { BillingService } from './billing.service';
+import { InvoiceService, deliveryState } from './invoice.service';
 
 const PLANS = `in:${Object.keys(PLAN_PRICING).join(',')}`;
 const today = () => new Date(`${dateString(new Date())}T00:00:00Z`);
@@ -49,6 +64,7 @@ export class SchoolBillingController {
   constructor(
     @Inject(DB) private readonly db: Db,
     private readonly billing: BillingService,
+    private readonly invoices: InvoiceService,
   ) {}
 
   /** `$user->school` (soft-deleted schools count as none). */
@@ -88,14 +104,88 @@ export class SchoolBillingController {
         ])
       : [[], 0];
     const gateway = await this.billing.gateway();
+    // not in legacy (2026-12-05): each payment's invoice and whether it was emailed / sent on WhatsApp.
+    const inv = payments.length
+      ? await this.db.query.invoices.findMany({
+          where: inArray(
+            invoicesTable.payment_id,
+            payments.map((p) => p.id),
+          ),
+        })
+      : [];
     return ok({
       school: school ? toModel('schools', school) : null,
-      payments: payments.map((p) => toModel('payments', p)),
+      payments: payments.map((p) => {
+        const i = inv.find((x) => x.payment_id === p.id);
+        return {
+          ...toModel('payments', p),
+          invoice: i
+            ? { id: Number(i.id), number: i.number, ...deliveryState(i) }
+            : null,
+        };
+      }),
       pricing: PLAN_PRICING,
+      gst_rate_pct: (await this.billing.gstBps('school')) / 100, // not in legacy (2026-12-05)
       gateway: gateway.name(),
       configured: gateway.isConfigured(),
       students_used: studentsUsed,
     });
+  }
+
+  /** not in legacy (2026-12-05): the institution's invoices, newest first, with their delivery state. */
+  @Roles(Role.Admin)
+  @Get('admin/billing/invoices')
+  async adminInvoices(@CurrentUser() user: users) {
+    const school = await this.school(user);
+    if (!school) return ok([]);
+    const rows = await this.db.query.invoices.findMany({
+      where: eq(invoicesTable.school_id, school.id),
+      orderBy: [desc(invoicesTable.id)],
+      limit: 100,
+    });
+    return ok(
+      rows.map((i) => ({
+        id: Number(i.id),
+        number: i.number,
+        plan_name: i.plan_name,
+        cycle: i.cycle,
+        total_paise: Number(i.total_paise),
+        currency: i.currency,
+        status: i.status,
+        issued_at: iso8601(i.issued_at),
+        paid_at: iso8601(i.paid_at),
+        ...deliveryState(i),
+      })),
+    );
+  }
+
+  /** not in legacy (2026-12-05): the PDF of one of the institution's own invoices. */
+  @Roles(Role.Admin)
+  @Get('admin/billing/invoices/:invoice/download')
+  async adminInvoiceDownload(
+    @CurrentUser() user: users,
+    @Param('invoice') raw: string,
+    @Res() res: Response,
+  ) {
+    const id = routeId(raw, 'Invoice');
+    const invoice = await this.db.query.invoices.findFirst({
+      where: eq(invoicesTable.id, id),
+    });
+    if (!invoice) throw modelNotFound('Invoice', id);
+    // Only an institution invoice (no student on it) of the admin's own school.
+    if (
+      invoice.user_id !== null ||
+      !user.school_id ||
+      invoice.school_id !== user.school_id
+    )
+      throw forbidden();
+    const bytes = await this.invoices.pdfBytes(invoice);
+    if (!bytes) throw new ApiException('Invoice not generated yet.', 404);
+    res
+      .status(200)
+      .type('application/pdf')
+      .attachment(`${invoice.number}.pdf`)
+      .send(bytes);
   }
 
   /**
@@ -135,8 +225,16 @@ export class SchoolBillingController {
     const gateway = await this.billing.gateway(
       (data.gateway as string | null) ?? null,
     );
+    // not in legacy (2026-12-05): GST from Web Studio → Billing is added (0 % by default).
+    const bps = await this.billing.gstBps('school');
+    const tax = gstOn(amount, bps);
     try {
-      return ok(await gateway.createCheckout(school, plan, amount));
+      return ok(
+        await gateway.createCheckout(school, plan, amount + tax, 'INR', {
+          rate_bps: bps,
+          paise: tax,
+        }),
+      );
     } catch (e) {
       // security: not in legacy: the gateway's error (raw response bodies, config
       // names) is logged, not returned.
@@ -148,6 +246,42 @@ export class SchoolBillingController {
         'Checkout failed: the payment gateway is unavailable. Try again later.',
       );
     }
+  }
+
+  /** not in legacy (2026-12-05): send an invoice (email and WhatsApp) again, to every recipient. */
+  @Roles(...RoleGroups.billing)
+  @Post('super/invoices/:invoice/resend')
+  async resendInvoice(@Param('invoice') raw: string) {
+    const id = routeId(raw, 'Invoice');
+    const invoice = await this.db.query.invoices.findFirst({
+      where: eq(invoicesTable.id, id),
+    });
+    if (!invoice) throw modelNotFound('Invoice', id);
+    return this.resent(invoice);
+  }
+
+  /** not in legacy (2026-12-05): the same, from the payment's row (the payment status page). */
+  @Roles(...RoleGroups.billing)
+  @Post('super/payments/:payment/resend-invoice')
+  async resendPaymentInvoice(@Param('payment') raw: string) {
+    const id = routeId(raw, 'Payment');
+    const invoice = await this.db.query.invoices.findFirst({
+      where: eq(invoicesTable.payment_id, id),
+    });
+    if (!invoice) throw new ApiException('This payment has no invoice.', 404);
+    return this.resent(invoice);
+  }
+
+  private async resent(invoice: typeof invoicesTable.$inferSelect) {
+    if (invoice.status !== 'paid')
+      throw new ApiException('Only a paid invoice can be sent.', 422);
+    const row = await this.invoices.resend(invoice);
+    return ok(
+      { id: Number(row.id), number: row.number, ...deliveryState(row, true) },
+      row.delivery_error
+        ? 'Sent again, with errors. See the delivery status.'
+        : 'Invoice sent again.',
+    );
   }
 
   /** BillingController::superIndex: every payment, newest first, 30 a page. */
@@ -164,7 +298,11 @@ export class SchoolBillingController {
       typeof rawSchool === 'string' && /^\d+$/.test(rawSchool)
         ? BigInt(rawSchool)
         : null;
-    const scope = school ? eq(paymentsTable.school_id, school) : undefined;
+    // Not in legacy (2026-12-05): school payments only (students' are on /super/payments/*).
+    const scope = and(
+      eq(paymentsTable.kind, 'school'),
+      school ? eq(paymentsTable.school_id, school) : undefined,
+    );
     // Not in legacy (2026-11-29): `?status=` (the page's status tabs). Anything else is ignored.
     const status =
       typeof rawStatus === 'string' && /^[a-z_]{1,30}$/.test(rawStatus)
@@ -257,22 +395,27 @@ export class SchoolBillingController {
     end.setUTCDate(end.getUTCDate() + Math.trunc(Number(data.days)));
     const now = new Date();
 
-    await this.db.insert(paymentsTable).values({
-      school_id: school.id,
-      gateway: 'manual',
-      plan,
-      amount_paise: BigInt(Math.trunc(Number(data.amount_paise))),
-      currency: 'INR',
-      status: 'paid',
-      period_start: start,
-      period_end: end,
-      meta: phpJsonEncode({
-        note: data.note ?? null,
-        granted_by: Number(user.id),
-      }),
-      created_at: now,
-      updated_at: now,
-    });
+    const [grant] = await this.db
+      .insert(paymentsTable)
+      .values({
+        school_id: school.id,
+        gateway: 'manual',
+        plan,
+        amount_paise: BigInt(Math.trunc(Number(data.amount_paise))),
+        currency: 'INR',
+        status: 'paid',
+        period_start: start,
+        period_end: end,
+        meta: phpJsonEncode({
+          note: data.note ?? null,
+          granted_by: Number(user.id),
+        }),
+        created_at: now,
+        updated_at: now,
+      })
+      .returning();
+    // not in legacy (2026-12-05): a grant with an amount received gets a (manual) invoice.
+    await this.invoices.issueForSchoolPaymentSafe(grant, true);
 
     const changed = dirtyFields(school, {
       plan,
