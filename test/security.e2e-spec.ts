@@ -1,8 +1,6 @@
 process.env.TZ = 'UTC';
 
 import { createHmac, randomBytes } from 'node:crypto';
-import { createServer } from 'node:http';
-import type { AddressInfo } from 'node:net';
 import { Test } from '@nestjs/testing';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import { and, eq, inArray } from 'drizzle-orm';
@@ -289,7 +287,7 @@ describe('Security hardening (e2e)', () => {
     const reload = (u: User) =>
       db.query.users.findFirst({ where: eq(users.id, u.id) });
 
-    it('answers 503 in production unless MSG91 is configured and enabled', async () => {
+    it('answers 503 in production unless WhatsApp has a verification template', async () => {
       setEnv('NODE_ENV', 'production');
       setEnv('OTP_LOGIN_ENABLED', '1'); // retired: no longer turns it on
       const send = await http()
@@ -301,42 +299,47 @@ describe('Security hardening (e2e)', () => {
         .post('/api/v1/auth/otp/verify')
         .send({ phone: phone(), otp: '123456' })
         .expect(503);
-      // Complete but switched off: still unavailable.
-      settings.set('sms', {
-        enabled: false,
-        auth_key: 'k',
-        template_id: 't1',
+      // Enabled but without a verification template, or switched off: still unavailable.
+      settings.set('whatsapp', {
+        enabled: true,
+        api_key: 'k',
+        namespace: 'ns',
       });
       await http()
         .post('/api/v1/auth/otp/send')
         .send({ phone: phone() })
         .expect(503);
-      settings.reset('sms');
+      settings.set('whatsapp', {
+        enabled: false,
+        verify_template: 'verify_code',
+      });
+      await http()
+        .post('/api/v1/auth/otp/send')
+        .send({ phone: phone() })
+        .expect(503);
+      settings.reset('whatsapp');
       setEnv('OTP_LOGIN_ENABLED', undefined);
       setEnv('NODE_ENV', 'test');
     });
 
-    it('in production with MSG91 sends the code by SMS (stubbed), never in the response', async () => {
-      const calls: { url: string; authkey: string }[] = [];
-      const stub = createServer((req, res) => {
-        calls.push({
-          url: req.url ?? '',
-          authkey: String(req.headers.authkey ?? ''),
-        });
-        req.resume();
-        res.setHeader('Content-Type', 'application/json');
-        res.end(JSON.stringify({ type: 'success', request_id: 'r1' }));
-      });
-      await new Promise<void>((r) => stub.listen(0, '127.0.0.1', r));
-      const port = (stub.address() as AddressInfo).port;
-      setEnv('MSG91_API_BASE', `http://127.0.0.1:${port}/api/v5`);
+    it('in production sends the code on WhatsApp (stubbed), never in the response', async () => {
       setEnv('NODE_ENV', 'production');
-      settings.set('sms', {
+      settings.set('whatsapp', {
         enabled: true,
-        auth_key: 'msg91-auth',
-        sender_id: 'BODHRA',
-        template_id: 'tmpl42',
+        api_key: 'k',
+        namespace: 'ns',
+        sender: '+91 91334 56737',
+        verify_template: 'verify_code',
       });
+      const fetch = jest.spyOn(globalThis, 'fetch').mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            errorCode: 0,
+            messages: [{ status: 'Accepted', reference: 'r1' }],
+          }),
+          { status: 200 },
+        ),
+      );
       try {
         const u = await mkUser('student', { phone: phone() });
         const res = await http()
@@ -344,32 +347,33 @@ describe('Security hardening (e2e)', () => {
           .send({ phone: u.phone })
           .expect(200);
         expect(res.body.data.otp).toBeUndefined();
-        for (let i = 0; i < 50 && !calls.length; i++)
+        for (let i = 0; i < 50 && !fetch.mock.calls.length; i++)
           await new Promise((r) => setTimeout(r, 20));
-        expect(calls).toHaveLength(1);
-        const q = new URL(calls[0].url, 'http://x').searchParams;
-        expect(calls[0].url.startsWith('/api/v5/otp?')).toBe(true);
-        expect(calls[0].authkey).toBe('msg91-auth');
-        expect(q.get('template_id')).toBe('tmpl42');
-        expect(q.get('sender')).toBe('BODHRA');
-        expect(q.get('mobile')).toBe(`91${u.phone}`);
-        // The SMS'd code signs in.
+        expect(fetch).toHaveBeenCalledTimes(1);
+        const msg = JSON.parse(
+          (fetch.mock.calls[0][1] as RequestInit).body as string,
+        ).messages.msg[0];
+        expect(msg.to).toEqual([{ number: `0091${u.phone}` }]);
+        const tpl = msg.richContent.conversation[0].template.whatsapp;
+        expect(tpl.element_name).toBe('verify_code');
+        const code = tpl.components[0].parameters[0].text as string;
+        // The WhatsApp code signs in.
         const verified = await http()
           .post('/api/v1/auth/otp/verify')
-          .send({ phone: u.phone, otp: q.get('otp') })
+          .send({ phone: u.phone, otp: code })
           .expect(200);
         expect(verified.body.data.token).toBeTruthy();
-        // An unknown phone gets the same answer and no SMS.
+        // An unknown phone gets the same answer and no message.
         await http()
           .post('/api/v1/auth/otp/send')
           .send({ phone: phone() })
           .expect(200);
         await new Promise((r) => setTimeout(r, 100));
-        expect(calls).toHaveLength(1);
+        expect(fetch).toHaveBeenCalledTimes(1);
       } finally {
-        settings.reset('sms');
+        fetch.mockRestore();
+        settings.reset('whatsapp');
         setEnv('NODE_ENV', 'test');
-        stub.close();
       }
     });
 

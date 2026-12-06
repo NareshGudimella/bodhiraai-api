@@ -9,8 +9,9 @@ import { seatsUsed } from '../common/seats';
 import { randomInt } from 'node:crypto';
 import { and, asc, eq, isNull, sql } from 'drizzle-orm';
 import { isDevelopment, otpDelivery } from '../config/env';
-import { Msg91Client } from '../integrations/msg91.client';
-import type { SmsConfig } from '../integrations/integrations';
+import { CmWhatsappClient } from '../integrations/cm-whatsapp.client';
+import type { WhatsappConfig } from '../integrations/integrations';
+import { templateParams } from '../integrations/whatsapp-templates';
 import { ApiException, ValidationFailed } from '../common/http/api.exception';
 import { laravelValidate } from '../common/http/laravel-validator';
 import { toModel } from '../common/http/eloquent';
@@ -92,7 +93,7 @@ export class AuthService {
   constructor(
     @Inject(DB) private readonly db: Db,
     private readonly tokens: TokenService,
-    private readonly sms: Msg91Client,
+    private readonly whatsapp: CmWhatsappClient,
     private readonly notices: NoticeMail,
   ) {}
 
@@ -410,20 +411,27 @@ export class AuthService {
   }
 
   /**
-   * security: not in legacy: 503 while the OTP feature is off (production
-   * without MSG91 configured and enabled, see otpDelivery()). Returns the SMS
-   * settings when codes go out by SMS, else null (the development flow).
+   * security: not in legacy: 503 while the OTP feature is off (production without WhatsApp
+   * configured with a verification template, see otpDelivery()). Returns the WhatsApp settings
+   * when codes go out on WhatsApp, else null (the development flow).
+   * not in legacy (2026-12-06): phone OTP codes always go out on WhatsApp (the owner's rule;
+   * it was SMS through MSG91), with the same verification template as the sign-up codes.
    */
-  async assertOtpEnabled(): Promise<SmsConfig | null> {
-    const sms = await this.sms.active();
-    if (!otpDelivery(!!sms)) {
+  async assertOtpEnabled(): Promise<
+    (WhatsappConfig & { verify_template: string }) | null
+  > {
+    const wa = await this.whatsapp.active();
+    const cfg = wa?.verify_template
+      ? (wa as WhatsappConfig & { verify_template: string })
+      : null;
+    if (!otpDelivery(!!cfg)) {
       throw new ApiException(
         'Phone OTP sign-in is not available. Sign in with your email or username and password.',
         503,
         'otp_unavailable',
       );
     }
-    return sms;
+    return cfg;
   }
 
   /**
@@ -434,7 +442,7 @@ export class AuthService {
    * inactive ones never get a code.
    */
   async sendOtp(dto: SendOtpDto) {
-    const sms = await this.assertOtpEnabled();
+    const wa = await this.assertOtpEnabled();
     const otp = String(randomInt(100000, 1000000));
     // Hashed for every request, so timing doesn't tell known phones from unknown.
     const otpHash = await hashPassword(otp);
@@ -463,14 +471,21 @@ export class AuthService {
       .set({ otp: otpHash, otp_expires_at: expires, updated_at: now })
       .where(eq(usersTable.id, existing.id));
     payload.phone = existing.phone;
-    if (sms) {
-      // not in legacy: the code goes out by SMS (MSG91), not awaited: neither
-      // the timing nor a failure (logged) tells known phones from unknown.
-      void this.sms
-        .sendOtp(sms, existing.phone ?? dto.phone, otp)
+    if (wa) {
+      // not in legacy: the code goes out on WhatsApp, not awaited: neither the timing
+      // nor a failure (logged) tells known phones from unknown.
+      void this.whatsapp
+        .sendTemplate(
+          wa,
+          existing.phone ?? dto.phone,
+          wa.verify_template,
+          templateParams('verify_template', [otp]),
+          undefined,
+          [otp], // Meta: an authentication template's copy-code button carries the code too
+        )
         .catch((e: unknown) =>
           this.logger.error(
-            `OTP SMS failed for user ${existing.id}: ${e instanceof Error ? e.message : String(e)}`,
+            `OTP WhatsApp failed for user ${existing.id}: ${e instanceof Error ? e.message : String(e)}`,
           ),
         );
     } else if (isDevelopment()) payload.otp = otp;

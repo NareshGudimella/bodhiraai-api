@@ -27,7 +27,7 @@ export const WHATSAPP_TEMPLATES = {
     category: 'authentication',
     variables: ['Code'],
     note: 'The copy-code button receives the same code.',
-    when: 'A user verifies their phone number.',
+    when: 'Phone sign-in (OTP), sign-up and phone verification codes.',
   },
   invite_template: {
     label: 'Invite',
