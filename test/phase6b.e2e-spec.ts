@@ -111,6 +111,10 @@ describe('Marketing site (e2e)', () => {
     // The Brand colours and fonts are gone from Web Studio.
     const schema = await get('/cms/settings', 'super').expect(200);
     expect(Object.keys(schema.body.data.schema)).not.toContain('brand');
+    // Unsaved switches show their default (on), as the code treats them.
+    const emailRows = await settings.all();
+    if (!('emails.welcome' in emailRows))
+      expect(schema.body.data.values['emails.welcome']).toBe(true);
   });
 
   it('serves the active collections, grouped FAQs and live posts', async () => {

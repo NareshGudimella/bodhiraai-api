@@ -19,6 +19,7 @@ import { HealthController } from './health/health.controller';
 import { JobsModule } from './jobs/jobs.service';
 import { LiveClassModule } from './live-class/live-class.module';
 import { MailModule } from './mail/mail.module';
+import { NoticeMailModule } from './mail/notice-mail.module';
 import { NotesModule } from './notes/notes.module';
 import { NotificationModule } from './notification/notification.module';
 import { ParentModule } from './parent/parent.module';
@@ -48,6 +49,7 @@ import { ReportsModule } from './reports/reports.module';
     JobsModule,
     StorageModule,
     MailModule,
+    NoticeMailModule,
     NotificationModule,
     AuthModule,
     StudentModule,

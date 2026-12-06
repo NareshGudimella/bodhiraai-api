@@ -13,6 +13,7 @@ const CFG: WhatsappConfig = {
   invite_app_link: false,
   payment_template: null,
   invoice_template: null,
+  verify_template: null,
   language: 'en',
 };
 
@@ -73,6 +74,34 @@ describe('CmWhatsappClient', () => {
         },
       ],
     });
+  });
+
+  it('adds a URL button component per button parameter (authentication templates)', async () => {
+    const fetch = respond(200, {
+      errorCode: 0,
+      messages: [{ status: 'Accepted', reference: 'ref-1' }],
+    });
+    await client().sendTemplate(
+      CFG,
+      '9876543210',
+      'verify_code',
+      ['123456'],
+      undefined,
+      ['123456'],
+    );
+    const init = fetch.mock.calls[0][1] as RequestInit;
+    const msg = JSON.parse(init.body as string).messages.msg[0];
+    expect(
+      msg.richContent.conversation[0].template.whatsapp.components,
+    ).toEqual([
+      { type: 'body', parameters: [{ type: 'text', text: '123456' }] },
+      {
+        type: 'button',
+        sub_type: 'url',
+        index: 0,
+        parameters: [{ type: 'text', text: '123456' }],
+      },
+    ]);
   });
 
   it("throws with CM.com's reason when the message is rejected", async () => {

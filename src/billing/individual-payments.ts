@@ -127,16 +127,29 @@ export class IndividualPayments {
 
   /** A completion for this order could not be verified. A paid row is never undone. */
   async fail(orderId: string, reason: string) {
-    await this.db
+    const set = { status: 'failed', failure_reason: reason };
+    const mine = and(
+      eq(paymentsTable.gateway_order_id, orderId),
+      eq(paymentsTable.kind, 'individual'),
+    );
+    // not in legacy (2026-12-06): the first failure of a payment emails the payer (one conditional UPDATE, so once).
+    const [first] = await this.db
       .update(paymentsTable)
-      .set({ status: 'failed', failure_reason: reason, updated_at: new Date() })
+      .set({ ...set, updated_at: new Date() })
       .where(
         and(
-          eq(paymentsTable.gateway_order_id, orderId),
-          eq(paymentsTable.kind, 'individual'),
+          mine,
           ne(paymentsTable.status, 'paid'),
+          ne(paymentsTable.status, 'failed'),
         ),
-      );
+      )
+      .returning();
+    if (first) void this.invoices.notifyPaymentFailed(first);
+    else
+      await this.db
+        .update(paymentsTable)
+        .set({ ...set, updated_at: new Date() })
+        .where(and(mine, eq(paymentsTable.status, 'failed')));
   }
 
   /** The paid row: the order's pending one, else a new one (demo, or an order from before the ledger). */

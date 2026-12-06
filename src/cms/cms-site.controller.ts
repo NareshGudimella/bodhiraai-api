@@ -292,9 +292,21 @@ export class CmsSiteController {
         Object.entries(SETTINGS_SCHEMA).filter(([g]) => allowed(g)),
       ),
       values: Object.fromEntries(
-        Object.entries(await this.settings.all()).filter(([k]) =>
-          allowed(k.split('.')[0]),
-        ),
+        Object.entries({
+          // not in legacy (2026-12-06): unsaved fields show their default (e.g. the Emails switches).
+          ...Object.fromEntries(
+            Object.entries(SETTINGS_SCHEMA).flatMap(([g, def]) =>
+              def.fields
+                .filter((f) => f.default !== undefined)
+                .map((f) => [`${g}.${f.key}`, f.default]),
+            ),
+          ),
+          ...Object.fromEntries(
+            Object.entries(await this.settings.all()).filter(
+              ([, v]) => v !== null,
+            ),
+          ),
+        }).filter(([k]) => allowed(k.split('.')[0])),
       ),
     });
   }

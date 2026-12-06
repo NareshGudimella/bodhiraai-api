@@ -379,7 +379,11 @@ describe('Invoice generation and delivery (e2e)', () => {
       const pending = await order('kid');
       expect((await ofPayment(failed)).count).toBe(0);
       expect((await ofPayment(pending)).count).toBe(0);
-      expect(mails()).toHaveLength(0);
+      // 2026-12-06: a failed payment emails the payer a notice (no invoice, no PDF).
+      expect(mails().map((m) => m.subject)).toEqual([
+        "Your Bodhira.ai payment didn't go through",
+      ]);
+      expect(mails()[0].attachments ?? []).toHaveLength(0);
       expect(sentWa()).toHaveLength(0);
     });
 

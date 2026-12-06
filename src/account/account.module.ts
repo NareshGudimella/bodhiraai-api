@@ -1,10 +1,17 @@
 import { Module } from '@nestjs/common';
 import { AuthModule } from '../auth/auth.module';
 import { AccountController } from './account.controller';
+import { ContactVerificationController } from './contact-verification.controller';
+import { ContactVerificationService } from './contact-verification.service';
 import { OnboardingController } from './onboarding.controller';
 
 @Module({
   imports: [AuthModule],
-  controllers: [AccountController, OnboardingController],
+  controllers: [
+    AccountController,
+    OnboardingController,
+    ContactVerificationController,
+  ],
+  providers: [ContactVerificationService],
 })
 export class AccountModule {}

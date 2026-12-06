@@ -39,6 +39,7 @@ import {
 } from '../storage/uploads';
 import { RosterService, type StudentInput } from './roster.service';
 import { classLabel, TeacherService } from './teacher.service';
+import { NoticeMail } from '../mail/notice-mail.service';
 import { signedFileUrl } from '../storage/file-url';
 
 const studentRules = (ignoreId?: bigint) => ({
@@ -82,6 +83,7 @@ export class RosterController {
     private readonly roster: RosterService,
     private readonly storage: StorageService,
     private readonly audit: AuditService,
+    private readonly notices: NoticeMail,
   ) {}
 
   /** not in legacy (2026-12-06): a password the teacher set is audited (never the password). */
@@ -163,8 +165,10 @@ export class RosterController {
       c,
       await this.input(data, avatar),
     );
-    if (data.password)
+    if (data.password) {
+      void this.notices.accountCreated(student); // not in legacy (2026-12-06)
       await this.auditPassword(user, client, student, 'teacher.roster.create');
+    }
     return ok(
       rosterRow(student, (data.roll_no as string | null) ?? null),
       `✓ ${student.name} added to ${classLabel(c)}.`,

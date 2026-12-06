@@ -51,6 +51,7 @@ import { PLAN_PRICING, gstOn } from './billing.constants';
 import { AuditService } from '../cms/audit.service';
 import { BillingService } from './billing.service';
 import { InvoiceService, deliveryState } from './invoice.service';
+import { NoticeMail } from '../mail/notice-mail.service';
 
 const PLANS = `in:${Object.keys(PLAN_PRICING).join(',')}`;
 const today = () => new Date(`${dateString(new Date())}T00:00:00Z`);
@@ -69,6 +70,7 @@ export class SchoolBillingController {
     private readonly billing: BillingService,
     private readonly invoices: InvoiceService,
     private readonly audit: AuditService,
+    private readonly notices: NoticeMail,
   ) {}
 
   /** `$user->school` (soft-deleted schools count as none). */
@@ -477,6 +479,17 @@ export class SchoolBillingController {
         .set({ ...changed, updated_at: now })
         .where(eq(schoolsTable.id, school.id));
     }
+    // not in legacy (2026-12-06): a grant of 0 has no invoice, so the admins are told by email (background).
+    if (amount === 0)
+      void this.invoices
+        .recipients({
+          billing_email: null,
+          billing_name: null,
+          user_id: null,
+          school_id: school.id,
+        })
+        .then((to) => this.notices.planActivated({ plan, start, end }, to))
+        .catch(() => undefined);
     return ok(
       null,
       `Granted ${school.name} → ${plan} for ${String(data.days as string | number)} days.`,

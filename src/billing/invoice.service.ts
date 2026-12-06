@@ -28,6 +28,7 @@ import {
 import { JobsService, logSafe } from '../jobs/jobs.service';
 import { cmNumber, CmWhatsappClient } from '../integrations/cm-whatsapp.client';
 import { MailService } from '../mail/mail.service';
+import { NoticeMail } from '../mail/notice-mail.service';
 import { NotificationService } from '../notification/notification.service';
 import { StorageService } from '../storage/storage.service';
 import { gstOn, pricePaiseFor } from './billing.constants';
@@ -54,6 +55,7 @@ export class InvoiceService {
     private readonly jobs: JobsService,
     private readonly whatsapp: CmWhatsappClient,
     private readonly notifications: NotificationService,
+    private readonly notices: NoticeMail,
   ) {
     jobs.handle('invoice', (d: { invoice: string }, { final }) =>
       this.deliver(BigInt(d.invoice), !final),
@@ -247,7 +249,12 @@ export class InvoiceService {
    * phone plus its active admins'. Deduped (emails case-insensitively, phones
    * by CM.com's number form); phones that can't be a number are dropped.
    */
-  private async recipients(invoice: invoices) {
+  async recipients(
+    invoice: Pick<
+      invoices,
+      'billing_email' | 'billing_name' | 'user_id' | 'school_id'
+    >,
+  ) {
     const emails: (string | null)[] = [invoice.billing_email];
     const phones: (string | null)[] = [];
     let name = invoice.billing_name ?? '';
@@ -300,6 +307,17 @@ export class InvoiceService {
       return d.length >= 10 ? `p${cmNumber(v)}` : '';
     });
     return { name, emails: em.map((v) => v.trim()), phones: ph };
+  }
+
+  /** not in legacy (2026-12-06): "payment failed" email to who the invoice would go to (the student, or the school's admins). Background, never throws. */
+  async notifyPaymentFailed(payment: payments) {
+    const to = await this.recipients({
+      billing_email: null,
+      billing_name: null,
+      user_id: payment.kind === 'individual' ? payment.user_id : null,
+      school_id: payment.kind === 'individual' ? null : payment.school_id,
+    }).catch(() => null);
+    if (to) await this.notices.paymentFailed(payment, to);
   }
 
   private schoolAdmins(schoolId: bigint) {
@@ -485,7 +503,8 @@ export class InvoiceService {
 
   /** The payment confirmation email: amount, plan, period, payment id, invoice number and where to view it. */
   private async plainTextBody(invoice: invoices, name: string) {
-    const total = numberFormat(Number(invoice.total_paise) / 100, 2);
+    const rupees = (paise: bigint) => numberFormat(Number(paise) / 100, 2);
+    const total = rupees(invoice.total_paise);
     const payment = invoice.payment_id
       ? await this.db.query.payments.findFirst({
           where: eq(paymentsTable.id, invoice.payment_id),
@@ -506,6 +525,15 @@ export class InvoiceService {
       `Hi ${name},`,
       '',
       `Thanks for your payment! We received ₹${total} for ${invoice.plan_name} (${invoice.cycle}).`,
+      // not in legacy (2026-12-06): the GST split, when the invoice has GST.
+      ...(invoice.tax_paise > 0n
+        ? [
+            '',
+            `Amount: ₹${rupees(invoice.amount_paise)}`,
+            `GST (${numberFormat(invoice.tax_rate_bps / 100, 0)}%): ₹${rupees(invoice.tax_paise)}`,
+            `Total: ₹${total}`,
+          ]
+        : []),
       '',
       `Invoice: ${invoice.number}`,
       ...(payment?.gateway_payment_id

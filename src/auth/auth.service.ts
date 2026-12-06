@@ -33,6 +33,7 @@ import {
   SendOtpDto,
   VerifyOtpDto,
 } from './dto/auth.dto';
+import { NoticeMail } from '../mail/notice-mail.service';
 import { hashPassword, verifyPassword } from './password';
 import { TokenService } from './token.service';
 import { userResource } from './user.resource';
@@ -92,6 +93,7 @@ export class AuthService {
     @Inject(DB) private readonly db: Db,
     private readonly tokens: TokenService,
     private readonly sms: Msg91Client,
+    private readonly notices: NoticeMail,
   ) {}
 
   private readonly logger = new Logger('Auth');
@@ -228,6 +230,7 @@ export class AuthService {
           'Account created. It is awaiting approval from your school; you can sign in once it is approved.',
       };
     }
+    void this.notices.welcome(user); // not in legacy (2026-12-06)
     return { result: await this.session(user), message: 'Account created.' };
   }
 
@@ -337,6 +340,7 @@ export class AuthService {
       now,
     );
 
+    void this.notices.welcome(user); // not in legacy (2026-12-06)
     const paid = !!plan && (plan.monthly_price > 0 || plan.yearly_price > 0);
     return {
       result: {

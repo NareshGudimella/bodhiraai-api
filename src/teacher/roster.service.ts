@@ -10,6 +10,7 @@ import {
 } from '../common/http/laravel';
 import { Role } from '../common/roles';
 import { hashPassword } from '../auth/password';
+import { clearVerification } from '../auth/verification-reset';
 import { TokenService } from '../auth/token.service';
 import { DB, type Db } from '../db/db';
 import { asc, countOf, myDesc } from '../db/helpers';
@@ -179,6 +180,7 @@ export class RosterService {
         phone: input.phone,
         gender: input.gender,
         dob: input.dob,
+        ...clearVerification(student, input), // not in legacy (2026-12-06)
         ...(input.password && {
           password: await hashPassword(input.password),
           must_change_password: true, // not in legacy (2026-12-06)

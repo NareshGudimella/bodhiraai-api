@@ -81,6 +81,8 @@ export const PROVIDERS = {
     payment_template: { rules: [...str(100), 'regex:/^[a-z0-9_]+$/'] },
     /** not in legacy (2026-12-05): the invoice; body variables {{1}} name, {{2}} invoice number, {{3}} amount, {{4}} download link. */
     invoice_template: { rules: [...str(100), 'regex:/^[a-z0-9_]+$/'] },
+    /** not in legacy (2026-12-06): the verification code (WhatsApp authentication template); body variable {{1}} the code, and the copy-code button gets it too. */
+    verify_template: { rules: [...str(100), 'regex:/^[a-z0-9_]+$/'] },
     language: {
       rules: [...str(10), 'regex:/^[a-z]{2}(_[A-Z]{2})?$/'],
       default: 'en',
@@ -161,6 +163,7 @@ export interface WhatsappConfig {
   invite_app_link: boolean;
   payment_template: S;
   invoice_template: S;
+  verify_template: S;
   language: S;
 }
 export interface PaymentsConfig {

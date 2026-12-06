@@ -11,6 +11,7 @@ import {
 } from '@nestjs/common';
 import { and, eq, inArray, or } from 'drizzle-orm';
 import { hashPassword } from '../auth/password';
+import { clearVerification } from '../auth/verification-reset';
 import { TokenService } from '../auth/token.service';
 import { CurrentUser, Roles } from '../common/decorators/auth.decorators';
 import { Client, type ClientInfo } from '../common/decorators/client.decorator';
@@ -25,6 +26,7 @@ import { DB, type Db } from '../db/db';
 import { asc, containsCi, myDesc } from '../db/helpers';
 import { users as usersTable } from '../db/schema';
 import type { users } from '../db/types';
+import { NoticeMail } from '../mail/notice-mail.service';
 
 const STAFF = STAFF_ROLES.join(',');
 const USER_MODEL = 'App\\Models\\User';
@@ -76,6 +78,7 @@ export class StaffController {
     @Inject(DB) private readonly db: Db,
     private readonly tokens: TokenService,
     private readonly audit: AuditService,
+    private readonly notices: NoticeMail,
   ) {}
 
   private async find(raw: string) {
@@ -158,6 +161,7 @@ export class StaffController {
       { type: USER_MODEL, id: row.id },
       { via: 'staff.created' },
     ); // not in legacy (2026-12-06)
+    void this.notices.accountCreated(row); // not in legacy (2026-12-06)
     return ok(staffResource(row), 'Staff account created.');
   }
 
@@ -184,6 +188,7 @@ export class StaffController {
         email: data.email as string,
         phone: (data.phone as string | null) ?? null,
         role: data.role as string,
+        ...clearVerification(target, data), // not in legacy (2026-12-06)
         ...(newPassword && {
           password: await hashPassword(data.password as string),
           must_change_password: true, // not in legacy (2026-12-06)

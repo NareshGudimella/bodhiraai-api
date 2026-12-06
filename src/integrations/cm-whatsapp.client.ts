@@ -34,13 +34,17 @@ export class CmWhatsappClient {
     return isConfigured('whatsapp', cfg) ? cfg : null;
   }
 
-  /** An approved template with its body parameters, in order. */
+  /**
+   * An approved template with its body parameters, in order. `buttonParams`
+   * (not in legacy, 2026-12-06): one text per URL button, for authentication templates.
+   */
   sendTemplate(
     cfg: WhatsappConfig,
     phone: string,
     name: string,
     params: string[] = [],
     language = cfg.language || 'en',
+    buttonParams: string[] = [],
   ) {
     return this.send(cfg, phone, name, {
       template: {
@@ -48,14 +52,22 @@ export class CmWhatsappClient {
           namespace: cfg.namespace,
           element_name: name,
           language: { policy: 'deterministic', code: language },
-          components: params.length
-            ? [
-                {
-                  type: 'body',
-                  parameters: params.map((text) => ({ type: 'text', text })),
-                },
-              ]
-            : [],
+          components: [
+            ...(params.length
+              ? [
+                  {
+                    type: 'body',
+                    parameters: params.map((text) => ({ type: 'text', text })),
+                  },
+                ]
+              : []),
+            ...buttonParams.map((text, index) => ({
+              type: 'button',
+              sub_type: 'url',
+              index,
+              parameters: [{ type: 'text', text }],
+            })),
+          ],
         },
       },
     });

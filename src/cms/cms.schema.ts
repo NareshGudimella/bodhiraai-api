@@ -21,6 +21,7 @@ export const SETTING_OVERRIDES: Record<string, string[]> = {
   'contact.email': ['nullable', 'email', 'max:190'],
   'grievance.email': ['nullable', 'email', 'max:190'],
   'billing.email': ['nullable', 'email', 'max:190'],
+  'emails.team_address': ['nullable', 'email', 'max:190'], // not in legacy (2026-12-06)
   // not in legacy (2026-12-05): GST rates in whole percent (India's slabs top out at 40 %).
   'billing.gst_individual_pct': ['nullable', 'integer', 'min:0', 'max:40'],
   'billing.gst_school_pct': ['nullable', 'integer', 'min:0', 'max:40'],
@@ -41,6 +42,8 @@ export type SettingField = {
   key: string;
   label: string;
   type: 'text' | 'textarea' | 'image' | 'color' | 'code' | 'number' | 'boolean';
+  /** not in legacy (2026-12-06): shown as the value until the group is saved (matches the code's fallback). */
+  default?: boolean;
 };
 
 export const SETTINGS_SCHEMA: Record<
@@ -144,6 +147,72 @@ export const SETTINGS_SCHEMA: Record<
     icon: 'fa-circle-play',
     fields: [{ key: 'video_url', label: 'Homepage video URL', type: 'text' }],
   },
+  // not in legacy (2026-12-06): the transactional emails legacy never sent; all on until saved here.
+  emails: {
+    label: 'Emails',
+    icon: 'fa-envelope',
+    fields: [
+      {
+        key: 'welcome',
+        label: 'Welcome email after sign-up',
+        type: 'boolean',
+        default: true,
+      },
+      {
+        key: 'password_changed',
+        label: 'Email when a password is changed',
+        type: 'boolean',
+        default: true,
+      },
+      {
+        key: 'account_created',
+        label: 'Email when an administrator creates an account',
+        type: 'boolean',
+        default: true,
+      },
+      {
+        key: 'lead_notify',
+        label: 'Email the team about new contact, enquiry and demo requests',
+        type: 'boolean',
+        default: true,
+      },
+      {
+        key: 'lead_confirm',
+        label: 'Confirmation email to people who contact us',
+        type: 'boolean',
+        default: true,
+      },
+      {
+        key: 'newsletter_welcome',
+        label: 'Welcome email to new newsletter subscribers',
+        type: 'boolean',
+        default: true,
+      },
+      {
+        key: 'plan_reminders',
+        label: 'Plan expiry reminders (7 days, 1 day, and when it ends)',
+        type: 'boolean',
+        default: true,
+      },
+      {
+        key: 'payment_failed',
+        label: 'Email when a payment fails',
+        type: 'boolean',
+        default: true,
+      },
+      {
+        key: 'plan_activated',
+        label: 'Email when a plan is activated without payment',
+        type: 'boolean',
+        default: true,
+      },
+      {
+        key: 'team_address',
+        label: 'Team address for new-lead emails (blank = Contact email)',
+        type: 'text',
+      },
+    ],
+  },
   // Not in legacy (2026-12-05): store listings the public /get-app link redirects to.
   app: {
     label: 'Mobile app',
@@ -162,6 +231,7 @@ export const SETTINGS_SCHEMA: Record<
         key: 'enabled',
         label: 'Show the seal in the website footer',
         type: 'boolean',
+        default: true,
       },
       {
         key: 'profile_url',

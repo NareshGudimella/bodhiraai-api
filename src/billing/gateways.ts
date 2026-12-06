@@ -143,7 +143,9 @@ abstract class Gateway {
   abstract name(): string;
   abstract isConfigured(): boolean;
   abstract verifyWebhook(payload: string, signature: string): Event;
-  abstract applyEvent(event: Event): Promise<payments | null>;
+  abstract applyEvent(
+    event: Event,
+  ): Promise<(payments & { just_failed?: true }) | null>;
 
   /** Payment::create([... 'status' => 'pending']). */
   protected async pendingPayment(
@@ -451,6 +453,8 @@ export class RazorpayGateway extends Gateway {
       // not in legacy (2026-12-05): why it failed, and how it was paid, for the status dashboard.
       const reason = dig(payload, 'payment', 'entity', 'error_description');
       const method = methodOf(event);
+      // not in legacy (2026-12-06): only the first failure of a payment is flagged (it triggers the "payment failed" email).
+      const first = payment.status !== 'failed';
       const changed: Record<string, unknown> = dirtyFields(payment, {
         status: 'failed',
         failure_reason:
@@ -461,10 +465,25 @@ export class RazorpayGateway extends Gateway {
       });
       if (!sameJson(payment.meta, meta)) changed.meta = meta;
       if (Object.keys(changed).length) {
-        await this.db
+        const [done] = await this.db
           .update(paymentsTable)
           .set({ ...changed, updated_at: new Date() })
-          .where(eq(paymentsTable.id, payment.id));
+          .where(
+            and(
+              eq(paymentsTable.id, payment.id),
+              // the transition is one conditional UPDATE, so parallel deliveries flag one
+              first ? ne(paymentsTable.status, 'failed') : undefined,
+              ne(paymentsTable.status, 'paid'),
+            ),
+          )
+          .returning({ id: paymentsTable.id });
+        if (first && done)
+          return {
+            ...payment,
+            status: 'failed',
+            failure_reason: String(changed.failure_reason),
+            just_failed: true as const,
+          };
       }
       return payment;
     }

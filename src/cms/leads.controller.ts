@@ -8,6 +8,7 @@ import { ok } from '../common/http/api-response';
 import { dirtyFields } from '../common/http/eloquent';
 import { laravelValidate, type Rules } from '../common/http/laravel-validator';
 import { DB, type Db } from '../db/db';
+import { NoticeMail } from '../mail/notice-mail.service';
 import {
   contact_messages,
   demo_requests,
@@ -28,7 +29,10 @@ const opt = (d: Data, k: string) => (d[k] as string | null | undefined) ?? null;
 export class LeadsController {
   private readonly logger = new Logger('Leads');
 
-  constructor(@Inject(DB) private readonly db: Db) {}
+  constructor(
+    @Inject(DB) private readonly db: Db,
+    private readonly notices: NoticeMail,
+  ) {}
 
   @Post('contact')
   @RateLimit(8)
@@ -41,6 +45,7 @@ export class LeadsController {
       message: ['nullable', 'string', 'max:5000'],
     });
     const now = new Date();
+    let saved = false;
     try {
       await this.db.insert(contact_messages).values({
         name: data.name as string,
@@ -55,10 +60,13 @@ export class LeadsController {
         created_at: now,
         updated_at: now,
       });
+      saved = true;
     } catch (e) {
       // Legacy acknowledges the visitor even when the row can't be saved.
       this.logger.warn(`Contact message not saved: ${String(e)}`);
     }
+    // not in legacy (2026-12-06): the team is told and the visitor gets a receipt.
+    if (saved) void this.notices.lead('contact', data);
     return ok(
       null,
       'Thanks — your message has been received. We will get back to you shortly.',
@@ -78,11 +86,14 @@ export class LeadsController {
       ip_address: client.ip,
     };
     const now = new Date();
+    let welcome = false;
     try {
       const existing = await this.db.query.newsletter_subscribers.findFirst({
         where: eq(newsletter_subscribers.email, data.email as string),
         orderBy: [asc(newsletter_subscribers.id)],
       });
+      // not in legacy (2026-12-06): welcome new and returning subscribers, not repeat sign-ups.
+      welcome = !existing || existing.status !== 'subscribed';
       if (!existing) {
         await this.db.insert(newsletter_subscribers).values({
           email: data.email as string,
@@ -102,6 +113,11 @@ export class LeadsController {
     } catch (e) {
       this.logger.warn(`Newsletter sign-up not saved: ${String(e)}`);
     }
+    if (welcome)
+      void this.notices.newsletterWelcome(
+        data.email as string,
+        opt(data, 'name'),
+      );
     return ok(null, 'You are subscribed — thank you!');
   }
 
@@ -124,6 +140,7 @@ export class LeadsController {
       created_at: now,
       updated_at: now,
     });
+    void this.notices.lead('enquiry', data); // not in legacy (2026-12-06)
     return ok(
       null,
       'Thank you! Your details have been submitted — our team will reach out to you soon.',
@@ -170,6 +187,7 @@ export class LeadsController {
       created_at: now,
       updated_at: now,
     });
+    void this.notices.lead('demo', data); // not in legacy (2026-12-06)
     return ok(
       null,
       "Thanks! We've received your details and our team will reach out to schedule your demo.",

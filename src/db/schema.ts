@@ -3054,6 +3054,42 @@ export const otp_attempts = pgTable(
   ],
 );
 
+// not in legacy (2026-12-06): the code sent to verify a user's email or phone
+// (POST /me/verify/*). One live code per user and channel; `target` is the address it
+// went to, and only the hash is stored.
+export const verification_codes = pgTable(
+  'verification_codes',
+  {
+    id: bigint('id', { mode: 'bigint' })
+      .primaryKey()
+      .generatedByDefaultAsIdentity(),
+    user_id: bigint('user_id', { mode: 'bigint' }).notNull(),
+    channel: varchar('channel', { length: 10 }).notNull(),
+    target: citext('target').notNull(),
+    code_hash: text('code_hash').notNull(),
+    attempts: integer('attempts').notNull().default(0),
+    expires_at: timestamp('expires_at', {
+      mode: 'date',
+      precision: 3,
+    }).notNull(),
+    created_at: timestamp('created_at', {
+      mode: 'date',
+      precision: 3,
+    }).notNull(),
+  },
+  (t) => [
+    foreignKey({
+      name: 'verification_codes_user_id_foreign',
+      columns: [t.user_id],
+      foreignColumns: [users.id],
+    }).onDelete('cascade'),
+    uniqueIndex('verification_codes_user_channel_unique').on(
+      t.user_id,
+      t.channel,
+    ),
+  ],
+);
+
 // not in legacy: the platform's outgoing-mail (SMTP) settings, edited in the super
 // admin panel (/super/mail-settings). A single row (id 1). `password_enc` is the
 // SMTP password encrypted with AES-256-GCM (`mail/mail-crypto.ts`); it is never
@@ -3172,5 +3208,32 @@ export const parent_contact_requests = pgTable(
     uniqueIndex('parent_contact_requests_pending_unique')
       .on(t.student_id)
       .where(sql`${t.status} = 'pending'`),
+  ],
+);
+
+// not in legacy (2026-12-06): one row per plan-expiry reminder sent, so each goes out once
+// (kind `plan_7d`/`plan_1d`; subject `subscription` or `school`; ref_date = the plan's end date).
+export const email_reminders = pgTable(
+  'email_reminders',
+  {
+    id: bigint('id', { mode: 'bigint' })
+      .primaryKey()
+      .generatedByDefaultAsIdentity(),
+    kind: text('kind').notNull(),
+    subject_type: text('subject_type').notNull(),
+    subject_id: bigint('subject_id', { mode: 'bigint' }).notNull(),
+    ref_date: date('ref_date', { mode: 'string' }).notNull(),
+    created_at: timestamp('created_at', {
+      mode: 'date',
+      precision: 3,
+    }).notNull(),
+  },
+  (t) => [
+    uniqueIndex('email_reminders_unique').on(
+      t.kind,
+      t.subject_type,
+      t.subject_id,
+      t.ref_date,
+    ),
   ],
 );

@@ -17,6 +17,7 @@ import {
 } from 'drizzle-orm';
 import { randomBytes } from 'node:crypto';
 import { hashPassword } from '../auth/password';
+import { clearVerification } from '../auth/verification-reset';
 import { ApiException, ValidationFailed } from '../common/http/api.exception';
 import {
   dateString,
@@ -54,6 +55,7 @@ import {
 import type { users } from '../db/types';
 import { classLabel } from '../teacher/teacher.service';
 import { TokenService } from '../auth/token.service';
+import { NoticeMail } from '../mail/notice-mail.service';
 import { RosterService } from '../teacher/roster.service';
 import { signedFileUrl } from '../storage/file-url';
 import { analyticsInsights } from './analytics-insights';
@@ -203,6 +205,7 @@ export class AdminService {
     @Inject(DB) private readonly db: Db,
     private readonly roster: RosterService,
     private readonly tokens: TokenService,
+    private readonly notices?: NoticeMail, // optional: unit tests build the service by hand
   ) {}
 
   /** The school's student ids as a SQL subquery (not in legacy, 2026-11-29: shared with the academics numbers). */
@@ -528,6 +531,8 @@ export class AdminService {
         updated_at: now,
       })
       .returning();
+    // not in legacy (2026-12-06): an account made with a password tells its owner (never the password).
+    if (!invite && s('password')) void this.notices?.accountCreated(row);
     // not in legacy: fixes a gap, an admin-added Direct student got no subscription
     // (so the paywall locked them out). Same trial as self sign-up.
     if (
@@ -565,6 +570,7 @@ export class AdminService {
       if (k in data) fields[k] = data[k];
     }
     if ('dob' in data) fields.dob = dateValue(data.dob);
+    Object.assign(fields, clearVerification(user, data)); // not in legacy (2026-12-06)
     // not in legacy: the branch (a branch manager can't move users out of its branch).
     if ('branch_id' in data && !isBranchManager(admin))
       fields.branch_id = await this.resolveBranch(admin, user.role, data);

@@ -18,12 +18,14 @@ import {
 import { FileInterceptor } from '@nestjs/platform-express';
 import { and, asc, eq, ne } from 'drizzle-orm';
 import { hashPassword, verifyPassword } from '../auth/password';
+import { clearVerification } from '../auth/verification-reset';
 import { TokenService } from '../auth/token.service';
 import { userResource } from '../auth/user.resource';
 import {
   CurrentTokenId,
   CurrentUser,
 } from '../common/decorators/auth.decorators';
+import { Client, type ClientInfo } from '../common/decorators/client.decorator';
 import { LIMITS, RateLimit } from '../common/decorators/rate-limit';
 import { ApiException, ValidationFailed } from '../common/http/api.exception';
 import { ok } from '../common/http/api-response';
@@ -32,6 +34,7 @@ import { laravelValidate } from '../common/http/laravel-validator';
 import { DB, type Db } from '../db/db';
 import { personal_access_tokens, users as usersTable } from '../db/schema';
 import type { users } from '../db/types';
+import { NoticeMail } from '../mail/notice-mail.service';
 import { StorageService } from '../storage/storage.service';
 import { IMPERSONATION_DEVICE } from '../super/impersonation.controller';
 import type { IncomingFile } from '../storage/upload-rules';
@@ -88,6 +91,7 @@ export class AccountController {
     @Inject(DB) private readonly db: Db,
     private readonly storage: StorageService,
     private readonly tokens: TokenService,
+    private readonly notices: NoticeMail,
   ) {}
 
   /** Multipart: name, phone, dob, gender, and an optional `avatar` image (≤4 MB). */
@@ -186,6 +190,7 @@ export class AccountController {
         ...('dob' in data && { dob: dobValue(data.dob) }),
         ...('gender' in data && { gender: data.gender as string | null }),
         ...(url && { avatar: url }),
+        ...clearVerification(user, data), // not in legacy (2026-12-06)
         updated_at: new Date(),
       })
       .where(eq(usersTable.id, user.id));
@@ -205,6 +210,7 @@ export class AccountController {
   async password(
     @CurrentUser() user: users,
     @CurrentTokenId() tokenId: bigint,
+    @Client() client: ClientInfo,
     @Body() body: unknown,
   ) {
     // Laravel: current_password => required|current_password,
@@ -248,6 +254,7 @@ export class AccountController {
       .where(eq(usersTable.id, user.id));
     // security: not in legacy: every other session is signed out; this one stays.
     await this.tokens.revokeAllForUser(user.id, tokenId);
+    void this.notices.passwordChanged(user, client); // not in legacy (2026-12-06)
     return ok(null, 'Password changed successfully.');
   }
 }

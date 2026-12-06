@@ -87,6 +87,9 @@ export class WebhookController {
       // not in legacy (2026-12-05): a paid school payment gets its invoice (once; delivery never fails the webhook).
       if (payment?.kind === 'school' && payment.status === 'paid')
         await this.invoices.issueForSchoolPaymentSafe(payment);
+      // not in legacy (2026-12-06): the payer hears about the first failure, in the background.
+      if (payment && 'just_failed' in payment)
+        void this.invoices.notifyPaymentFailed(payment);
       this.logger.log(
         `${label} webhook applied: event=${JSON.stringify(event[typeKey] ?? null)} payment_id=${String(payment?.id ?? null)}`,
       );

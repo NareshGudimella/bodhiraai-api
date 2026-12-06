@@ -22,6 +22,7 @@ import {
   SchoolAdminsService,
   schoolAdminResource,
 } from './school-admins.service';
+import { NoticeMail } from '../mail/notice-mail.service';
 import { SuperService } from './super.service';
 
 const NO_ADMIN = 'have a School Admin';
@@ -63,6 +64,7 @@ export class SchoolAdminsController {
     private readonly admins: SchoolAdminsService,
     @Inject(DB) private readonly db: Db,
     private readonly audit: AuditService,
+    private readonly notices: NoticeMail,
   ) {}
 
   @Get()
@@ -91,6 +93,7 @@ export class SchoolAdminsController {
     await this.audit.log(user, client, 'user.password_set', subject, {
       via: 'school_admin.created',
     });
+    void this.notices.accountCreated(u); // not in legacy (2026-12-06)
     return ok(schoolAdminResource(u), 'School Admin created.');
   }
 

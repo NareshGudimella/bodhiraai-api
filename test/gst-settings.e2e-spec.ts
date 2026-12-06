@@ -380,6 +380,14 @@ describe('Configurable GST (e2e)', () => {
         tax_paise: 179982n,
         total_paise: BigInt(total),
       });
+      // 2026-12-06: the email body shows the split; a tax-free invoice keeps the single total.
+      const body = (i: typeof inv) =>
+        app.get(InvoiceService)['plainTextBody'](i, 'Pat');
+      const text = await body(inv);
+      expect(text).toContain(
+        'Amount: ₹9,999.00\nGST (18%): ₹1,799.82\nTotal: ₹11,798.82',
+      );
+      expect(await body({ ...inv, tax_paise: 0n })).not.toContain('GST');
     });
 
     it('a manual grant amount includes GST at the school rate; audited', async () => {

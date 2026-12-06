@@ -7,7 +7,11 @@ import {
 } from '@nestjs/common';
 import { and, isNull, lt, or, sql } from 'drizzle-orm';
 import { DB, type Db } from '../db/db';
-import { payment_events, student_invites } from '../db/schema';
+import {
+  payment_events,
+  student_invites,
+  verification_codes,
+} from '../db/schema';
 import { logSafe } from '../jobs/jobs.service';
 import { LoginAudit } from './login-audit.service';
 import { TokenService } from './token.service';
@@ -66,6 +70,15 @@ export class SessionCleanup
     return gone.length;
   }
 
+  /** not in legacy (2026-12-06): expired email/phone verification codes. */
+  async purgeVerificationCodes() {
+    const gone = await this.db
+      .delete(verification_codes)
+      .where(lt(verification_codes.expires_at, sql`now()`))
+      .returning({ id: verification_codes.id });
+    return gone.length;
+  }
+
   onApplicationBootstrap() {
     if (!runsCleanup(process.env)) return;
     const run = () =>
@@ -74,13 +87,15 @@ export class SessionCleanup
         this.audit.purge(),
         this.purgePaymentEvents(),
         this.purgeInvites(),
+        this.purgeVerificationCodes(),
       ])
-        .then(([n, e, p, i]) => {
+        .then(([n, e, p, i, v]) => {
           if (n) this.logger.log(`removed ${n} ended session(s)`);
           // not in legacy (2026-12-05): login_events are kept 180 days.
           if (e) this.logger.log(`removed ${e} old login event(s)`);
           if (p) this.logger.log(`removed ${p} old payment event(s)`);
           if (i) this.logger.log(`removed ${i} old invite(s)`);
+          if (v) this.logger.log(`removed ${v} expired verification code(s)`);
         })
         .catch((e: unknown) =>
           this.logger.warn(`session cleanup failed: ${logSafe(e)}`),

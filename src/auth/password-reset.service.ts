@@ -8,6 +8,7 @@ import { DB, type Db } from '../db/db';
 import { password_reset_tokens, users } from '../db/schema';
 import { JobsService } from '../jobs/jobs.service';
 import { MailService } from '../mail/mail.service';
+import { NoticeMail } from '../mail/notice-mail.service';
 import { strRandom } from '../storage/laravel-str';
 import { hashPassword, verifyPassword } from './password';
 import { TokenService } from './token.service';
@@ -45,6 +46,7 @@ export class PasswordResetService {
     private readonly tokens: TokenService,
     private readonly jobs: JobsService,
     private readonly audit: LoginAudit,
+    private readonly notices: NoticeMail,
   ) {
     jobs.handle('password-reset', (d: { user: string }) =>
       this.sendEmail(BigInt(d.user)),
@@ -194,6 +196,7 @@ export class PasswordResetService {
         { event: 'password_reset', result: 'success', userId: user.id },
         client,
       );
+    void this.notices.passwordChanged(user, client); // not in legacy (2026-12-06)
     this.logger.log(`Password reset for user ${user.id}`);
     return PASSWORDS.reset;
   }

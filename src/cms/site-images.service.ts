@@ -7,11 +7,21 @@ import { site_settings } from '../db/schema';
 /** site_settings group holding replaced theme images: key = web path, value = {"_": url}. */
 export const SITE_IMAGES_GROUP = 'site_images';
 
+// not in legacy (2026-12-06, owner): recommended sizes for the homepage banners, shown on upload.
+const BANNER_REC: Record<string, string> = {
+  desktop:
+    'Recommended 2400×800 px (3:1). Shown full width on tablets and desktops; other shapes are cropped, so keep text and faces away from the edges.',
+  mobile: 'Recommended 1080×1920 px (9:16). Shown on phones.',
+};
+
 /**
  * Curated "main images" of the public site (legacy SiteImageController::MAIN).
  * Content managers may replace only these.
  */
-export const MAIN_IMAGES: Record<string, { path: string; label: string }[]> = {
+export const MAIN_IMAGES: Record<
+  string,
+  { path: string; label: string; rec?: string }[]
+> = {
   Brand: [
     {
       path: 'assets/img/logo/bodhira-logo-light.png',
@@ -54,7 +64,11 @@ export const MAIN_IMAGES: Record<string, { path: string; label: string }[]> = {
     ['blog-fallback-1.jpg', 'Blog card fallback 1'],
     ['blog-fallback-2.jpg', 'Blog card fallback 2'],
     ['blog-fallback-3.jpg', 'Blog card fallback 3'],
-  ].map(([file, label]) => ({ path: `assets/img/home/${file}`, label })),
+  ].map(([file, label]) => ({
+    path: `assets/img/home/${file}`,
+    label,
+    rec: BANNER_REC[/-(desktop|mobile)\./.exec(file)?.[1] ?? ''], // undefined (omitted) for other images
+  })),
   Hero: [
     {
       path: 'assets/img/portrait-happy-cute-little-indian-260nw-2542824705.jpg',
