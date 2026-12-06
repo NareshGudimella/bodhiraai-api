@@ -1004,16 +1004,19 @@ export class SuperService {
         latency_ms: null,
       });
     }
-    // Mail: only a complete SMTP configuration sends in production.
+    // Mail: only a complete SMTP or SES configuration sends in production.
     try {
       const m = await this.mail.view();
-      const smtp = m.mailer === 'smtp' && !!m.host;
+      const ses = m.mailer === 'ses' && !!m.region; // not in legacy (2026-12-06)
+      const smtp = (m.mailer === 'smtp' && !!m.host) || ses;
       checks.push({
         name: 'Mail',
         status: smtp || !prod ? 'healthy' : 'degraded',
-        detail: smtp
-          ? `smtp · ${m.host}:${m.port ?? ''}`
-          : `${m.mailer} mailer (mail is not sent)`,
+        detail: ses
+          ? `ses · ${m.region}`
+          : smtp
+            ? `smtp · ${m.host}:${m.port ?? ''}`
+            : `${m.mailer} mailer (mail is not sent)`,
         latency_ms: null,
       });
     } catch (e) {

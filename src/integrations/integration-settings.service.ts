@@ -1,5 +1,5 @@
 import { Inject, Injectable, Logger, type OnModuleInit } from '@nestjs/common';
-import { eq, isNotNull, sql } from 'drizzle-orm';
+import { eq, isNotNull, or, sql } from 'drizzle-orm';
 import { DB, type Db } from '../db/db';
 import { integration_settings, mail_settings } from '../db/schema';
 import type { integration_settings as Row } from '../db/types';
@@ -59,7 +59,13 @@ export class IntegrationSettingsService implements OnModuleInit {
         integration_settings,
         sql`${integration_settings.secrets} <> '{}'::jsonb`,
       ),
-      this.db.$count(mail_settings, isNotNull(mail_settings.password_enc)),
+      this.db.$count(
+        mail_settings,
+        or(
+          isNotNull(mail_settings.password_enc),
+          isNotNull(mail_settings.secret_enc),
+        ),
+      ),
     ]);
     return a + b > 0;
   }

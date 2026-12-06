@@ -19,6 +19,9 @@
  *   sms       MSG91_AUTH_KEY, MSG91_SENDER_ID, MSG91_TEMPLATE_ID (saved disabled)
  *   mail      MAIL_MAILER=smtp, MAIL_HOST, MAIL_PORT, MAIL_SCHEME, MAIL_USERNAME,
  *             MAIL_PASSWORD, MAIL_FROM_ADDRESS, MAIL_FROM_NAME
+ *             (not in legacy, 2026-12-06: MAIL_MAILER=ses with AWS_SES_REGION,
+ *             optional AWS_SES_ACCESS_KEY_ID, AWS_SES_SECRET_ACCESS_KEY,
+ *             AWS_SES_CONFIGURATION_SET)
  */
 process.env.TZ = 'UTC';
 
@@ -81,19 +84,29 @@ export function envSettings(): Record<Provider | 'mail', Values> {
       daily_token_limit: e('AI_DAILY_TOKEN_LIMIT'),
     },
     mail:
-      e('MAIL_MAILER') === 'smtp'
+      e('MAIL_MAILER') === 'ses'
         ? {
-            mailer: 'smtp',
-            host: e('MAIL_HOST'),
-            port: String(port),
-            encryption:
-              e('MAIL_SCHEME') === 'smtps' || port === 465 ? 'ssl' : 'none',
-            username: e('MAIL_USERNAME'),
-            password: e('MAIL_PASSWORD'),
+            mailer: 'ses',
+            region: e('AWS_SES_REGION'),
+            access_key_id: e('AWS_SES_ACCESS_KEY_ID'),
+            secret_access_key: e('AWS_SES_SECRET_ACCESS_KEY'),
+            config_set: e('AWS_SES_CONFIGURATION_SET'),
             from_address: e('MAIL_FROM_ADDRESS') ?? 'hello@example.com',
             from_name: e('MAIL_FROM_NAME') ?? 'Bodhira',
           }
-        : {},
+        : e('MAIL_MAILER') === 'smtp'
+          ? {
+              mailer: 'smtp',
+              host: e('MAIL_HOST'),
+              port: String(port),
+              encryption:
+                e('MAIL_SCHEME') === 'smtps' || port === 465 ? 'ssl' : 'none',
+              username: e('MAIL_USERNAME'),
+              password: e('MAIL_PASSWORD'),
+              from_address: e('MAIL_FROM_ADDRESS') ?? 'hello@example.com',
+              from_name: e('MAIL_FROM_NAME') ?? 'Bodhira',
+            }
+          : {},
   };
 }
 
@@ -103,7 +116,9 @@ const shown = (p: Provider | 'mail', v: Values) =>
     Object.entries(v).map(([k, val]) => [
       k,
       val !== null &&
-      (p === 'mail' ? k === 'password' : secretFields(p).includes(k))
+      (p === 'mail'
+        ? k === 'password' || k === 'secret_access_key'
+        : secretFields(p).includes(k))
         ? '(set)'
         : val,
     ]),
@@ -143,16 +158,31 @@ async function main() {
       });
     } else {
       await mail.save(
-        {
-          mailer: 'smtp',
-          host: values.host,
-          port: Number(values.port),
-          encryption: values.encryption as 'ssl' | 'none',
-          username: values.username,
-          password: values.password,
-          from_address: values.from_address!,
-          from_name: values.from_name,
-        },
+        values.mailer === 'ses'
+          ? {
+              mailer: 'ses',
+              host: null,
+              port: null,
+              encryption: null,
+              username: null,
+              password: null,
+              region: values.region,
+              access_key_id: values.access_key_id,
+              secret_access_key: values.secret_access_key,
+              config_set: values.config_set,
+              from_address: values.from_address!,
+              from_name: values.from_name,
+            }
+          : {
+              mailer: 'smtp',
+              host: values.host,
+              port: Number(values.port),
+              encryption: values.encryption as 'ssl' | 'none',
+              username: values.username,
+              password: values.password,
+              from_address: values.from_address!,
+              from_name: values.from_name,
+            },
         null,
       );
       await audit.log(null, client, 'mail_settings.updated', null, {

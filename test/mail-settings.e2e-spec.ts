@@ -2,6 +2,7 @@ process.env.TZ = 'UTC';
 
 import { Test } from '@nestjs/testing';
 import type { NestExpressApplication } from '@nestjs/platform-express';
+import { SESv2Client } from '@aws-sdk/client-sesv2';
 import { eq } from 'drizzle-orm';
 import request from 'supertest';
 import { AppModule } from '../src/app.module';
@@ -230,5 +231,134 @@ describe('Super admin mail settings (e2e)', () => {
     expect(typeof res.body.data.error).toBe('string');
     expect(JSON.stringify(res.body)).not.toContain('zz-secret-never-shown');
     expect(JSON.stringify(res.body)).not.toContain('mailer-user');
+  });
+
+  // not in legacy (2026-12-06): the `ses` mailer.
+  describe('Amazon SES', () => {
+    const ses = {
+      mailer: 'ses',
+      region: 'ap-south-1',
+      access_key_id: 'AKIAEXAMPLEKEY123',
+      secret_access_key: 'ses-secret-never-shown',
+      config_set: 'bodhira-set',
+      from_address: 'noreply@example.test',
+      from_name: 'Bodhira',
+    };
+
+    it('validates the region and both-or-neither keys', async () => {
+      await clear();
+      for (const region of [undefined, 'India', 'AP-SOUTH-1', 'ap-south']) {
+        const r = await http()
+          .put(URL)
+          .set(sup)
+          .send({ ...ses, region })
+          .expect(422);
+        expect(r.body.errors).toHaveProperty('region');
+      }
+      const noSecret = await http()
+        .put(URL)
+        .set(sup)
+        .send({ ...ses, secret_access_key: undefined })
+        .expect(422);
+      expect(noSecret.body.errors).toHaveProperty('secret_access_key');
+      const noKey = await http()
+        .put(URL)
+        .set(sup)
+        .send({ ...ses, access_key_id: undefined })
+        .expect(422);
+      expect(noKey.body.errors).toHaveProperty('access_key_id');
+      await http()
+        .put(URL)
+        .set(sup)
+        .send({ ...ses, config_set: 'bad name!' })
+        .expect(422);
+      expect((await db.select().from(mail_settings)).length).toBe(0);
+    });
+
+    it('saves, encrypts the secret, never returns it, and keeps it on a blank save', async () => {
+      const res = await http().put(URL).set(sup).send(ses).expect(200);
+      expect(res.body.data).toMatchObject({
+        mailer: 'ses',
+        region: 'ap-south-1',
+        access_key_id: 'AKIAEXAMPLEKEY123',
+        secret_set: true,
+        config_set: 'bodhira-set',
+      });
+      expect(JSON.stringify(res.body)).not.toContain(ses.secret_access_key);
+      const [row] = await db.select().from(mail_settings);
+      expect(row.secret_enc).toMatch(/^v1:/);
+      expect(row.secret_enc).not.toContain(ses.secret_access_key);
+
+      const kept = await http()
+        .put(URL)
+        .set(sup)
+        .send({ ...ses, secret_access_key: '', region: 'eu-west-1' })
+        .expect(200);
+      expect(kept.body.data.secret_set).toBe(true);
+      const [after] = await db.select().from(mail_settings);
+      expect(after.secret_enc).toBe(row.secret_enc);
+      const logs = await db
+        .select()
+        .from(audit_logs)
+        .where(eq(audit_logs.action, 'mail_settings.updated'));
+      expect(JSON.stringify(logs.map((l) => l.changes))).not.toContain(
+        ses.secret_access_key,
+      );
+
+      // no keys at all = the AWS default credential chain; the stored secret goes
+      const none = await http()
+        .put(URL)
+        .set(sup)
+        .send({ ...ses, access_key_id: '', secret_access_key: '' })
+        .expect(200);
+      expect(none.body.data).toMatchObject({
+        access_key_id: null,
+        secret_set: false,
+      });
+    });
+
+    it('test-send goes through the SES client (production accepts ses) and sanitises errors', async () => {
+      // no keys: production has no APP_SECRET in this suite to decrypt a stored secret
+      await http()
+        .put(URL)
+        .set(sup)
+        .send({ ...ses, access_key_id: '', secret_access_key: '' })
+        .expect(200);
+      const send = jest
+        .spyOn(SESv2Client.prototype, 'send')
+        .mockImplementation(
+          () => Promise.resolve({ MessageId: 'm1' }) as never,
+        );
+      const env = process.env.NODE_ENV;
+      process.env.NODE_ENV = 'production';
+      try {
+        const res = await http()
+          .post(`${URL}/test`)
+          .set(sup)
+          .send({ to: 'someone@example.test' })
+          .expect(200);
+        expect(res.body.data).toEqual({ sent: true });
+        expect(send).toHaveBeenCalledTimes(1);
+
+        send.mockImplementationOnce(
+          () =>
+            Promise.reject(
+              Object.assign(new Error('Email address is not verified.'), {
+                name: 'MessageRejected',
+              }),
+            ) as never,
+        );
+        const bad = await http()
+          .post(`${URL}/test`)
+          .set(sup)
+          .send({ to: 'someone@example.test' })
+          .expect(200);
+        expect(bad.body.data.sent).toBe(false);
+        expect(bad.body.data.error).toMatch(/^SES rejected the message/);
+      } finally {
+        process.env.NODE_ENV = env;
+        send.mockRestore();
+      }
+    });
   });
 });

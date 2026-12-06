@@ -1,4 +1,5 @@
 import { Injectable, Logger } from '@nestjs/common';
+import { SESv2Client, SendEmailCommand } from '@aws-sdk/client-sesv2';
 import { createTransport, type Transporter } from 'nodemailer';
 import { productionMailProblem, type MailConfig } from './mail-config';
 import { MailSettingsService } from './mail-settings.service';
@@ -16,7 +17,28 @@ export class MailNotConfigured extends Error {}
 /** Error text for display: no credentials, one line, bounded. */
 export function sanitizeMailError(e: unknown, cfg?: MailConfig): string {
   let text = e instanceof Error ? e.message : String(e);
-  for (const secret of [cfg?.password, cfg?.username]) {
+  // not in legacy (2026-12-06): plain messages for the common SES failures.
+  const name = e instanceof Error ? e.name : '';
+  if (name === 'MessageRejected' || /not verified/i.test(text)) {
+    return 'SES rejected the message: verify the From address/domain in SES (and, while the SES account is in the sandbox, the recipient too).';
+  }
+  if (
+    [
+      'UnrecognizedClientException',
+      'InvalidSignatureException',
+      'InvalidClientTokenId',
+      'SignatureDoesNotMatch',
+      'AccessDeniedException',
+    ].includes(name)
+  ) {
+    return 'SES rejected the credentials.';
+  }
+  for (const secret of [
+    cfg?.password,
+    cfg?.username,
+    cfg?.accessKeyId,
+    cfg?.secretAccessKey,
+  ]) {
     if (secret && secret.length >= 3) text = text.split(secret).join('***');
   }
   text = text.replace(/\s+/g, ' ').trim();
@@ -29,6 +51,9 @@ export function sanitizeMailError(e: unknown, cfg?: MailConfig): string {
  *  - `log` (Laravel's default): the message is written to the log, nothing is sent.
  *  - `smtp`: nodemailer with the host, port, encryption (`tls` STARTTLS, `ssl`
  *    implicit TLS, or none), username and password.
+ *  - `ses` (not in legacy, 2026-12-06): Amazon SES through nodemailer's SES
+ *    transport (raw MIME, so attachments work); keys from the panel, else the
+ *    AWS default credential chain (an instance role).
  *  - `array`: kept in memory (`sent`), for unit tests (never stored).
  * Send failures throw, as in Laravel.
  */
@@ -36,6 +61,7 @@ export function sanitizeMailError(e: unknown, cfg?: MailConfig): string {
 export class MailService {
   private readonly logger = new Logger('Mail');
   private transport: { key: string; transporter: Transporter } | null = null;
+  private sesTransport: { key: string; transporter: Transporter } | null = null;
   readonly sent: MailMessage[] = [];
 
   constructor(private readonly settings: MailSettingsService) {}
@@ -64,6 +90,35 @@ export class MailService {
       };
     }
     return this.transport.transporter;
+  }
+
+  /** The cached SES transport; rebuilt when the settings change. */
+  sesTransporter(cfg: MailConfig): Transporter {
+    const key = JSON.stringify([
+      cfg.region,
+      cfg.accessKeyId,
+      cfg.secretAccessKey,
+    ]);
+    if (this.sesTransport?.key !== key) {
+      this.sesTransport?.transporter.close();
+      const sesClient = new SESv2Client({
+        region: cfg.region ?? undefined,
+        credentials:
+          cfg.accessKeyId && cfg.secretAccessKey
+            ? {
+                accessKeyId: cfg.accessKeyId,
+                secretAccessKey: cfg.secretAccessKey,
+              }
+            : undefined, // the default credential chain
+      });
+      this.sesTransport = {
+        key,
+        transporter: createTransport({
+          SES: { sesClient, SendEmailCommand },
+        }),
+      };
+    }
+    return this.sesTransport.transporter;
   }
 
   async send(message: MailMessage): Promise<void> {
@@ -95,11 +150,16 @@ export class MailService {
       );
       return;
     }
-    if (cfg.mailer !== 'smtp') {
+    if (cfg.mailer !== 'smtp' && cfg.mailer !== 'ses') {
       throw new Error(`Mailer [${cfg.mailer}] is not defined.`);
     }
 
-    await this.smtp(cfg).sendMail({
+    const transporter =
+      cfg.mailer === 'ses' ? this.sesTransporter(cfg) : this.smtp(cfg);
+    await transporter.sendMail({
+      ...(cfg.mailer === 'ses' && cfg.configSet
+        ? { ses: { ConfigurationSetName: cfg.configSet } }
+        : {}),
       from: { address: cfg.fromAddress, name: cfg.fromName },
       to: message.to.name
         ? { address: message.to.address, name: message.to.name }

@@ -7,13 +7,19 @@ import { defaultMailConfig, type MailConfig } from './mail-config';
 import { decryptSecret, encryptSecret } from './mail-crypto';
 
 export interface MailSettingsInput {
-  mailer: 'smtp' | 'log';
+  mailer: 'smtp' | 'ses' | 'log';
   host: string | null;
   port: number | null;
   encryption: 'tls' | 'ssl' | 'none' | null;
   username: string | null;
   /** null/empty keeps the stored password. */
   password: string | null;
+  /** `ses` (not in legacy, 2026-12-06): region, optional key pair (both or neither), optional configuration set. */
+  region?: string | null;
+  access_key_id?: string | null;
+  /** null/empty keeps the stored secret. */
+  secret_access_key?: string | null;
+  config_set?: string | null;
   from_address: string;
   from_name: string | null;
 }
@@ -51,6 +57,16 @@ export class MailSettingsService {
         );
       }
     }
+    let secretAccessKey: string | null = null;
+    if (row.secret_enc) {
+      try {
+        secretAccessKey = decryptSecret(row.secret_enc);
+      } catch {
+        this.logger.error(
+          'The stored SES secret access key could not be decrypted: check APP_SECRET.',
+        );
+      }
+    }
     return {
       source: 'database',
       mailer: row.mailer,
@@ -59,6 +75,10 @@ export class MailSettingsService {
       encryption: (row.encryption as MailConfig['encryption']) ?? 'none',
       username: row.username,
       password,
+      region: row.region,
+      accessKeyId: row.access_key_id,
+      secretAccessKey,
+      configSet: row.config_set,
       fromAddress: row.from_address,
       fromName: row.from_name ?? '',
     };
@@ -83,6 +103,10 @@ export class MailSettingsService {
         encryption: d.encryption,
         username: d.username,
         password_set: false,
+        region: null,
+        access_key_id: null,
+        secret_set: false,
+        config_set: null,
         from_address: d.fromAddress,
         from_name: d.fromName,
         updated_at: null,
@@ -97,6 +121,10 @@ export class MailSettingsService {
       encryption: row.encryption ?? 'none',
       username: row.username,
       password_set: !!row.password_enc,
+      region: row.region,
+      access_key_id: row.access_key_id,
+      secret_set: !!row.secret_enc,
+      config_set: row.config_set,
       from_address: row.from_address,
       from_name: row.from_name,
       updated_at: row.updated_at.toISOString(),
@@ -111,7 +139,23 @@ export class MailSettingsService {
     if (input.password) {
       password_enc = encryptSecret(input.password); // MailKeyError without a key
     }
+    // The SES fields change only when saving as `ses`; neither key, or both.
+    let ses = {};
+    if (input.mailer === 'ses') {
+      const keyId = input.access_key_id || null;
+      let secret_enc = keyId ? (existing?.secret_enc ?? null) : null;
+      if (keyId && input.secret_access_key) {
+        secret_enc = encryptSecret(input.secret_access_key);
+      }
+      ses = {
+        region: input.region ?? null,
+        access_key_id: keyId,
+        secret_enc,
+        config_set: input.config_set || null,
+      };
+    }
     const values = {
+      ...ses,
       mailer: input.mailer,
       host: input.host,
       port: input.port,
@@ -127,7 +171,10 @@ export class MailSettingsService {
       .insert(mail_settings)
       .values({ id: 1, ...values })
       .onConflictDoUpdate({ target: mail_settings.id, set: values });
-    return { password_changed: !!input.password };
+    return {
+      password_changed: !!input.password,
+      secret_changed: !!input.secret_access_key,
+    };
   }
 
   /** not in legacy: removes the stored SMTP password. Returns false when none was stored. */

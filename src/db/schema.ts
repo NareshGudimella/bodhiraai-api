@@ -1369,7 +1369,9 @@ export const payments = pgTable(
     paid_at: timestamp('paid_at', { mode: 'date', precision: 0 }),
     // not in legacy (2026-12-05): the GST inside amount_paise (rate from Web Studio → Billing).
     tax_rate_bps: integer('tax_rate_bps').notNull().default(0),
-    tax_paise: bigint('tax_paise', { mode: 'bigint' }).notNull().default(sql`0`),
+    tax_paise: bigint('tax_paise', { mode: 'bigint' })
+      .notNull()
+      .default(sql`0`),
   },
   // return type written out: payments and subscriptions point at each other, which TS can't infer.
   (t): PgTableExtraConfigValue[] => [
@@ -3096,7 +3098,7 @@ export const verification_codes = pgTable(
 // returned by the API.
 export const mail_settings = pgTable('mail_settings', {
   id: smallint('id').primaryKey(),
-  /** `smtp` or `log`. */
+  /** `smtp`, `ses` or `log`. */
   mailer: citext('mailer').notNull(),
   host: citext('host'),
   port: integer('port'),
@@ -3104,6 +3106,11 @@ export const mail_settings = pgTable('mail_settings', {
   encryption: citext('encryption'),
   username: citext('username'),
   password_enc: text('password_enc'),
+  // not in legacy (2026-12-06): the `ses` mailer (Amazon SES). No keys = the AWS default credential chain.
+  region: citext('region'),
+  access_key_id: text('access_key_id'),
+  secret_enc: text('secret_enc'),
+  config_set: text('config_set'),
   from_address: citext('from_address').notNull(),
   from_name: citext('from_name'),
   updated_by: bigint('updated_by', { mode: 'bigint' }),
