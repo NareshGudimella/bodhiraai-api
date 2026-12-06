@@ -14,6 +14,13 @@ const CFG: WhatsappConfig = {
   payment_template: null,
   invoice_template: null,
   verify_template: null,
+  welcome_template: null,
+  password_changed_template: null,
+  account_ready_template: null,
+  payment_failed_template: null,
+  plan_reminder_template: null,
+  plan_ended_template: null,
+  plan_activated_template: null,
   language: 'en',
 };
 

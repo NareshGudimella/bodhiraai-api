@@ -9,6 +9,8 @@ import { DB, type Db } from '../db/db';
 import { schools, student_invites, users as usersTable } from '../db/schema';
 import type { users } from '../db/types';
 import { CmWhatsappClient } from '../integrations/cm-whatsapp.client';
+import { templateParams } from '../integrations/whatsapp-templates';
+import { appUrl } from '../mail/notice-mail.service';
 import { MailService } from '../mail/mail.service';
 import { schoolBranding } from '../common/branding';
 import { AuthService } from './auth.service';
@@ -19,12 +21,6 @@ const sha256 = (v: string) => createHash('sha256').update(v).digest('hex');
 const INVITE_DAYS = 7;
 const webUrl = () =>
   (process.env.WEB_URL ?? 'http://localhost:3000').replace(/\/$/, '');
-
-/** The institute's app link (…/get-app/<slug>), else the site's /get-app. */
-const appUrl = (loginUrl: string | null) =>
-  loginUrl
-    ? loginUrl.replace(/\/login\/([^/]+)$/, '/get-app/$1')
-    : `${(process.env.WEB_URL ?? 'http://localhost:3000').replace(/\/$/, '')}/get-app`;
 
 /** `ra***@gmail.com`: enough to recognise the address, not to read it. */
 export const maskEmail = (e: string | null) =>
@@ -175,13 +171,18 @@ export class StudentInviteService {
         );
     if (sent.whatsapp && cfg && template && s.phone)
       await this.whatsapp
-        .sendTemplate(cfg, s.phone, template, [
-          s.name,
-          school,
-          url,
-          // not in legacy (2026-12-06): only when the approved template has {{4}}.
-          ...(cfg.invite_app_link ? [appUrl(loginUrl)] : []),
-        ])
+        .sendTemplate(
+          cfg,
+          s.phone,
+          template,
+          templateParams('invite_template', [
+            s.name,
+            school,
+            url,
+            // not in legacy (2026-12-06): only when the approved template has {{4}}.
+            ...(cfg.invite_app_link ? [appUrl(loginUrl)] : []),
+          ]),
+        )
         .then(() => mark('sent_whatsapp_at'))
         .catch((e: unknown) =>
           this.logger.error(

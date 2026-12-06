@@ -4,6 +4,12 @@ import { schoolBranding } from '../common/branding';
 import type { ClientInfo } from '../common/decorators/client.decorator';
 import { SettingsService } from '../cms/settings.service';
 import { DB, type Db } from '../db/db';
+import { CmWhatsappClient } from '../integrations/cm-whatsapp.client';
+import type { WhatsappConfig } from '../integrations/integrations';
+import {
+  templateParams,
+  type WhatsappTemplateKey,
+} from '../integrations/whatsapp-templates';
 import { plans, schools } from '../db/schema';
 import { MailService } from './mail.service';
 
@@ -19,7 +25,12 @@ export type NoticeFlag =
   | 'payment_failed'
   | 'plan_activated';
 
-type Person = { email: string | null; name?: string | null };
+type Person = {
+  email: string | null;
+  name?: string | null;
+  phone?: string | null;
+};
+type Recipients = { name: string; emails: string[]; phones?: string[] };
 type AccountPerson = Person & {
   school_id: bigint | null;
   username?: string | null;
@@ -27,6 +38,12 @@ type AccountPerson = Person & {
 
 export const webUrl = () =>
   (process.env.WEB_URL ?? 'http://localhost:3000').replace(/\/$/, '');
+
+/** The institute's app link (…/get-app/<slug>), else the site's /get-app. */
+export const appUrl = (loginUrl: string | null) =>
+  loginUrl
+    ? loginUrl.replace(/\/login\/([^/]+)$/, '/get-app/$1')
+    : `${webUrl()}/get-app`;
 
 /** `12 Dec 2026` (the stored date is UTC midnight). */
 const day = (d: Date) =>
@@ -41,6 +58,14 @@ const str = (v: unknown) => (typeof v === 'string' ? v : '');
 
 /** One header line: no line breaks, bounded. */
 const oneLine = (s: string) => s.replace(/\s+/g, ' ').trim().slice(0, 120);
+
+/** `6 Dec 2026, 10:42 am` (IST; the WhatsApp text has no "IST"). */
+const istTime = (d: Date) =>
+  d.toLocaleString('en-IN', {
+    timeZone: 'Asia/Kolkata',
+    dateStyle: 'medium',
+    timeStyle: 'short',
+  });
 
 /** `12 Dec 2026, 4:30 pm IST`. */
 export const istStamp = (d: Date) =>
@@ -86,7 +111,51 @@ export class NoticeMail {
     @Inject(DB) private readonly db: Db,
     private readonly mail: MailService,
     private readonly settings: SettingsService,
+    private readonly cm: CmWhatsappClient,
   ) {}
+
+  /**
+   * not in legacy (2026-12-06): the WhatsApp twin of an email, to the same person when they
+   * have a phone. Needs WhatsApp active, the template set in the panel and the same
+   * `emails.*` switch on. Best effort: a failure is logged, never thrown.
+   */
+  async whatsapp(
+    flag: NoticeFlag,
+    key: WhatsappTemplateKey & keyof WhatsappConfig,
+    phone: string | null | undefined,
+    values: string[],
+  ) {
+    try {
+      if (!phone) return false;
+      const cfg = await this.cm.active();
+      const template = cfg?.[key];
+      if (!cfg || typeof template !== 'string' || !template) return false;
+      if (!(await this.enabled(flag))) return false;
+      await this.cm.sendTemplate(
+        cfg,
+        phone,
+        template,
+        templateParams(key, values),
+      );
+      return true;
+    } catch (e) {
+      this.logger.error(
+        `WhatsApp ${key} failed: ${e instanceof Error ? e.message : String(e)}`,
+      );
+      return false;
+    }
+  }
+
+  /** The same message to each of `phones` (an invoice-style recipient list). */
+  private async eachPhone(
+    flag: NoticeFlag,
+    key: WhatsappTemplateKey & keyof WhatsappConfig,
+    to: Recipients,
+    values: (name: string) => string[],
+  ) {
+    for (const phone of to.phones ?? [])
+      await this.whatsapp(flag, key, phone, values(to.name || 'there'));
+  }
 
   /** Defaults to on; Web Studio → Emails switches each one off. */
   async enabled(flag: NoticeFlag) {
@@ -160,9 +229,11 @@ export class NoticeMail {
         })
       : null;
     const own = school && !school.is_direct ? school : null;
+    const branded = (own && schoolBranding(own)?.login_url) || null;
     return {
       name: own?.name ?? 'Bodhira.ai',
-      loginUrl: (own && schoolBranding(own)?.login_url) || `${webUrl()}/login`,
+      loginUrl: branded || `${webUrl()}/login`,
+      appLink: appUrl(branded),
     };
   }
 
@@ -173,7 +244,11 @@ export class NoticeMail {
 
   private async sendWelcome(user: Person & { school_id: bigint | null }) {
     const first = (user.name ?? '').trim().split(/\s+/)[0] || 'there';
-    const { loginUrl } = await this.institute(user.school_id);
+    const { loginUrl, appLink } = await this.institute(user.school_id);
+    await this.whatsapp('welcome', 'welcome_template', user.phone, [
+      first,
+      appLink,
+    ]);
     return this.notify('welcome', user, `Welcome to Bodhira.ai, ${first}`, [
       `Hi ${first},`,
       '',
@@ -185,8 +260,18 @@ export class NoticeMail {
   }
 
   /** E2: never includes the password; says when and from where. */
-  passwordChanged(user: Person, client?: ClientInfo | null) {
+  async passwordChanged(user: Person, client?: ClientInfo | null) {
     const device = client?.userAgent ? deviceOf(client.userAgent) : null;
+    await this.whatsapp(
+      'password_changed',
+      'password_changed_template',
+      user.phone,
+      [
+        user.name ?? 'there',
+        istTime(new Date()),
+        `${webUrl()}/forgot-password`,
+      ],
+    );
     return this.notify(
       'password_changed',
       user,
@@ -211,8 +296,14 @@ export class NoticeMail {
   }
 
   private async sendAccountCreated(user: AccountPerson) {
-    if (!user.email) return false;
     const { name, loginUrl } = await this.institute(user.school_id);
+    await this.whatsapp(
+      'account_created',
+      'account_ready_template',
+      user.phone,
+      [user.name ?? 'there', name, loginUrl],
+    );
+    if (!user.email) return false;
     return this.notify(
       'account_created',
       user,
@@ -311,7 +402,7 @@ export class NoticeMail {
   /** Each recipient gets their own mail; true when at least one went out. */
   private async eachOf(
     flag: NoticeFlag,
-    to: { name: string; emails: string[] },
+    to: Recipients,
     subject: string,
     lines: (name: string) => string[],
   ) {
@@ -335,7 +426,7 @@ export class NoticeMail {
       amount_paise: bigint;
       failure_reason: string | null;
     },
-    to: { name: string; emails: string[] },
+    to: Recipients,
   ) {
     return this.guard('Payment failed', async () => {
       const school = payment.kind !== 'individual';
@@ -362,13 +453,24 @@ export class NoticeMail {
           `Try again: ${webUrl()}${school ? '/app/billing' : '/app/plan'}`,
         ],
       );
+      await this.eachPhone(
+        'payment_failed',
+        'payment_failed_template',
+        to,
+        (name) => [
+          name,
+          this.rupees(payment.amount_paise),
+          plan,
+          `${webUrl()}${school ? '/app/billing' : '/app/plan'}`,
+        ],
+      );
     });
   }
 
   /** E7: a school plan was switched on with no payment (a manual grant of ₹0). Never throws. */
   planActivated(
     grant: { plan: string; start: Date; end: Date },
-    to: { name: string; emails: string[] },
+    to: Recipients,
   ) {
     return this.guard('Plan activated', async () => {
       const plan = await this.planName(`school_${grant.plan}`);
@@ -387,6 +489,12 @@ export class NoticeMail {
           '',
           `View your plan: ${webUrl()}/app/billing`,
         ],
+      );
+      await this.eachPhone(
+        'plan_activated',
+        'plan_activated_template',
+        to,
+        (name) => [name, plan, day(grant.end), `${webUrl()}/app/billing`],
       );
     });
   }

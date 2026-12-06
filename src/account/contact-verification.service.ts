@@ -12,6 +12,7 @@ import { DB, type Db } from '../db/db';
 import { users as usersTable, verification_codes } from '../db/schema';
 import type { users } from '../db/types';
 import { CmWhatsappClient } from '../integrations/cm-whatsapp.client';
+import { templateParams } from '../integrations/whatsapp-templates';
 import { MailService } from '../mail/mail.service';
 
 type Channel = 'email' | 'phone';
@@ -112,7 +113,7 @@ export class ContactVerificationService {
           cfg!,
           target,
           template!,
-          [code],
+          templateParams('verify_template', [code]),
           undefined,
           [code], // Meta: an authentication template's copy-code button carries the code too
         );

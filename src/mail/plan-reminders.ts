@@ -126,6 +126,29 @@ export class PlanReminders
     ];
   }
 
+  /** not in legacy (2026-12-06): the WhatsApp twin of the reminder, to the same person. */
+  private whatsapp(
+    days: number,
+    to: { name: string; phone: string | null },
+    plan: string,
+    date: string,
+    link: string,
+  ) {
+    return days
+      ? this.notices.whatsapp(
+          'plan_reminders',
+          'plan_reminder_template',
+          to.phone,
+          [to.name, plan, pretty(date), link],
+        )
+      : this.notices.whatsapp(
+          'plan_reminders',
+          'plan_ended_template',
+          to.phone,
+          [to.name, plan, link],
+        );
+  }
+
   private subject(days: number, date: string) {
     return days
       ? `Your Bodhira.ai plan ends on ${pretty(date)}`
@@ -158,19 +181,16 @@ export class PlanReminders
         where: eq(plans.key, sub.plan),
         orderBy: [asc(plans.id)],
       });
+      const planName = plan?.name ?? sub.plan;
+      const link = `${webUrl()}/app/plan`;
+      const wa = await this.whatsapp(days, user, planName, date, link);
       const ok = await this.notices.notify(
         'plan_reminders',
         user,
         this.subject(days, date),
-        this.lines(
-          user.name,
-          plan?.name ?? sub.plan,
-          days,
-          date,
-          `${webUrl()}/app/plan`,
-        ),
+        this.lines(user.name, planName, days, date, link),
       );
-      if (ok) sent++;
+      if (ok || wa) sent++;
       else await this.release(claim);
     }
     return sent;
@@ -209,20 +229,20 @@ export class PlanReminders
         orderBy: [asc(plans.id)],
       });
       let any = false;
-      for (const admin of admins)
+      const planName = plan?.name ?? `${school.name} ${school.plan}`;
+      const link = `${webUrl()}/app/billing`;
+      for (const admin of admins) {
+        const wa = await this.whatsapp(days, admin, planName, date, link);
         any =
           (await this.notices.notify(
             'plan_reminders',
             admin,
             this.subject(days, date),
-            this.lines(
-              admin.name,
-              plan?.name ?? `${school.name} ${school.plan}`,
-              days,
-              date,
-              `${webUrl()}/app/billing`,
-            ),
-          )) || any;
+            this.lines(admin.name, planName, days, date, link),
+          )) ||
+          wa ||
+          any;
+      }
       if (any) sent++;
       else await this.release(claim);
     }

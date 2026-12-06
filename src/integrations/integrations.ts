@@ -89,6 +89,14 @@ export const PROVIDERS = {
     invoice_template: { rules: [...str(100), 'regex:/^[a-z0-9_]+$/'] },
     /** not in legacy (2026-12-06): the verification code (WhatsApp authentication template); body variable {{1}} the code, and the copy-code button gets it too. */
     verify_template: { rules: [...str(100), 'regex:/^[a-z0-9_]+$/'] },
+    /** not in legacy (2026-12-06): one optional template per transactional email event (whatsapp-templates.ts). Empty: no WhatsApp for it. */
+    welcome_template: { rules: [...str(100), 'regex:/^[a-z0-9_]+$/'] },
+    password_changed_template: { rules: [...str(100), 'regex:/^[a-z0-9_]+$/'] },
+    account_ready_template: { rules: [...str(100), 'regex:/^[a-z0-9_]+$/'] },
+    payment_failed_template: { rules: [...str(100), 'regex:/^[a-z0-9_]+$/'] },
+    plan_reminder_template: { rules: [...str(100), 'regex:/^[a-z0-9_]+$/'] },
+    plan_ended_template: { rules: [...str(100), 'regex:/^[a-z0-9_]+$/'] },
+    plan_activated_template: { rules: [...str(100), 'regex:/^[a-z0-9_]+$/'] },
     language: {
       rules: [...str(10), 'regex:/^[a-z]{2}(_[A-Z]{2})?$/'],
       default: 'en',
@@ -183,6 +191,13 @@ export interface WhatsappConfig {
   payment_template: S;
   invoice_template: S;
   verify_template: S;
+  welcome_template: S;
+  password_changed_template: S;
+  account_ready_template: S;
+  payment_failed_template: S;
+  plan_reminder_template: S;
+  plan_ended_template: S;
+  plan_activated_template: S;
   language: S;
 }
 export interface FirebaseConfig {

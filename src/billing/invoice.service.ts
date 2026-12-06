@@ -27,6 +27,7 @@ import {
 } from '../common/http/laravel';
 import { JobsService, logSafe } from '../jobs/jobs.service';
 import { cmNumber, CmWhatsappClient } from '../integrations/cm-whatsapp.client';
+import { templateParams } from '../integrations/whatsapp-templates';
 import { MailService } from '../mail/mail.service';
 import { NoticeMail } from '../mail/notice-mail.service';
 import { NotificationService } from '../notification/notification.service';
@@ -204,17 +205,22 @@ export class InvoiceService {
           [
             'p',
             cfg.payment_template,
-            [to.name, total, invoice.plan_name, invoice.number],
+            templateParams('payment_template', [
+              to.name,
+              total,
+              invoice.plan_name,
+              invoice.number,
+            ]),
           ],
           [
             'i',
             cfg.invoice_template,
-            [
+            templateParams('invoice_template', [
               to.name,
               invoice.number,
               total,
               signInvoiceLink(invoice.public_id),
-            ],
+            ]),
           ],
         ] as const)
       : [];

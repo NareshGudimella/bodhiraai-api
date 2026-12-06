@@ -12,6 +12,7 @@ import {
   type Configs,
   type Provider,
 } from './integrations';
+import { WHATSAPP_TEMPLATES } from './whatsapp-templates';
 
 /**
  * not in legacy: provider settings (R2, MSG91, payment gateways, Anthropic)
@@ -114,6 +115,8 @@ export class IntegrationSettingsService implements OnModuleInit {
       updated_at: row?.updated_at.toISOString() ?? null,
       values,
       secrets,
+      // not in legacy (2026-12-06): the WhatsApp template list for the panel (names and when, no secrets).
+      ...(p === 'whatsapp' && { templates: WHATSAPP_TEMPLATES }),
     };
   }
 
