@@ -20,6 +20,7 @@ import { WebHandoffService } from './web-handoff.service';
     LoginAudit,
   ],
   exports: [
+    AuthService,
     TokenService,
     StudentInviteService,
     LoginAudit,

@@ -67,11 +67,12 @@ export class ContactVerificationService {
     private readonly limiter: RateLimiter,
   ) {}
 
-  async send(user: users, channel: Channel) {
+  /** `signup`: the stepped sign-up's code (also to sign back in to an unfinished sign-up, so a verified contact gets one too). */
+  async send(user: users, channel: Channel, opts: { signup?: boolean } = {}) {
     const c = COPY[channel];
     const target = user[c.column];
     if (!target) throw ValidationFailed.field(c.column, c.missing);
-    if (user[c.verified])
+    if (user[c.verified] && !opts.signup)
       throw new ApiException(c.already, 422, 'already_verified');
     // Checked before the limits are counted, like the OTP routes: a disabled feature touches no state.
     const cfg = channel === 'phone' ? await this.whatsapp.active() : null;
@@ -107,7 +108,7 @@ export class ContactVerificationService {
       });
     try {
       if (channel === 'email')
-        await this.mail.send(emailMessage(user, target, code));
+        await this.mail.send(emailMessage(user, target, code, opts.signup));
       else
         await this.whatsapp.sendTemplate(
           cfg!,
@@ -207,18 +208,20 @@ export class ContactVerificationService {
   }
 }
 
-function emailMessage(user: users, to: string, code: string) {
+function emailMessage(user: users, to: string, code: string, signup = false) {
   return {
-    to: { address: to, name: user.name },
+    to: { address: to, name: user.name || undefined },
     subject: `Your Bodhira.ai verification code: ${code}`,
     text: [
-      `Hello ${user.name},`,
+      user.name ? `Hello ${user.name},` : 'Hello,',
       '',
       'Your Bodhira.ai verification code is:',
       '',
       code,
       '',
-      'This code is valid for 10 minutes. Enter it in your account settings to verify your email address.',
+      signup
+        ? 'This code is valid for 10 minutes. Enter it in the Bodhira.ai sign-up screen to continue.'
+        : 'This code is valid for 10 minutes. Enter it in your account settings to verify your email address.',
       '',
       "If you didn't request this code, you can ignore this email. Your account is safe.",
       '',

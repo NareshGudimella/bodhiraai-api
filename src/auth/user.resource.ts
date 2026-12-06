@@ -22,6 +22,8 @@ export function userResource(
     status: user.status,
     // not in legacy (2026-12-05): a student an admin added who hasn't finished onboarding.
     onboarding_required: user.role === 'student' && user.onboarded_at === null,
+    // not in legacy (2026-12-06): the stepped self sign-up's next step; null = finished.
+    signup_step: user.signup_step ?? null,
     // not in legacy (2026-12-05): staff set a temporary password; the clients show the change-password screen until it is changed.
     must_change_password: user.must_change_password,
     // not in legacy: the branch (null = the whole institution; a branch_manager always has one).

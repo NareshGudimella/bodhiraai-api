@@ -1,3 +1,5 @@
+import { SignupAuthController, SignupController } from './signup.controller';
+import { SignupService } from './signup.service';
 import { Module } from '@nestjs/common';
 import { AuthModule } from '../auth/auth.module';
 import { AccountController } from './account.controller';
@@ -13,7 +15,9 @@ import { OnboardingController } from './onboarding.controller';
     OnboardingController,
     ContactVerificationController,
     DevicesController,
+    SignupAuthController,
+    SignupController,
   ],
-  providers: [ContactVerificationService],
+  providers: [ContactVerificationService, SignupService],
 })
 export class AccountModule {}

@@ -2168,6 +2168,9 @@ export const users = pgTable(
       mode: 'date',
       precision: 0,
     }).default(sql`now()`),
+    // not in legacy (2026-12-06): the self sign-up step still to do (verify, contact, password,
+    // profile, details, plan); null = finished (and every account made any other way).
+    signup_step: varchar('signup_step', { length: 16 }),
     // not in legacy (2026-12-05): set when staff set a temporary password; cleared when the user changes it.
     must_change_password: boolean('must_change_password')
       .notNull()
