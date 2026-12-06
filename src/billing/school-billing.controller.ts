@@ -21,6 +21,7 @@ import {
 } from 'drizzle-orm';
 import type { Response } from 'express';
 import { CurrentUser, Roles } from '../common/decorators/auth.decorators';
+import { Client, type ClientInfo } from '../common/decorators/client.decorator';
 import { ApiException, ValidationFailed } from '../common/http/api.exception';
 import { ok } from '../common/http/api-response';
 import { dirtyFields, toModel } from '../common/http/eloquent';
@@ -30,6 +31,7 @@ import {
   iso8601,
   modelNotFound,
   phpJsonEncode,
+  phpRound,
   routeId,
 } from '../common/http/laravel';
 import { laravelValidate } from '../common/http/laravel-validator';
@@ -46,6 +48,7 @@ import {
 } from '../db/schema';
 import type { users } from '../db/types';
 import { PLAN_PRICING, gstOn } from './billing.constants';
+import { AuditService } from '../cms/audit.service';
 import { BillingService } from './billing.service';
 import { InvoiceService, deliveryState } from './invoice.service';
 
@@ -65,6 +68,7 @@ export class SchoolBillingController {
     @Inject(DB) private readonly db: Db,
     private readonly billing: BillingService,
     private readonly invoices: InvoiceService,
+    private readonly audit: AuditService,
   ) {}
 
   /** `$user->school` (soft-deleted schools count as none). */
@@ -251,31 +255,51 @@ export class SchoolBillingController {
   /** not in legacy (2026-12-05): send an invoice (email and WhatsApp) again, to every recipient. */
   @Roles(...RoleGroups.billing)
   @Post('super/invoices/:invoice/resend')
-  async resendInvoice(@Param('invoice') raw: string) {
+  async resendInvoice(
+    @CurrentUser() user: users,
+    @Client() client: ClientInfo,
+    @Param('invoice') raw: string,
+  ) {
     const id = routeId(raw, 'Invoice');
     const invoice = await this.db.query.invoices.findFirst({
       where: eq(invoicesTable.id, id),
     });
     if (!invoice) throw modelNotFound('Invoice', id);
-    return this.resent(invoice);
+    return this.resent(invoice, user, client);
   }
 
   /** not in legacy (2026-12-05): the same, from the payment's row (the payment status page). */
   @Roles(...RoleGroups.billing)
   @Post('super/payments/:payment/resend-invoice')
-  async resendPaymentInvoice(@Param('payment') raw: string) {
+  async resendPaymentInvoice(
+    @CurrentUser() user: users,
+    @Client() client: ClientInfo,
+    @Param('payment') raw: string,
+  ) {
     const id = routeId(raw, 'Payment');
     const invoice = await this.db.query.invoices.findFirst({
       where: eq(invoicesTable.payment_id, id),
     });
     if (!invoice) throw new ApiException('This payment has no invoice.', 404);
-    return this.resent(invoice);
+    return this.resent(invoice, user, client);
   }
 
-  private async resent(invoice: typeof invoicesTable.$inferSelect) {
+  private async resent(
+    invoice: typeof invoicesTable.$inferSelect,
+    user: users,
+    client: ClientInfo,
+  ) {
     if (invoice.status !== 'paid')
       throw new ApiException('Only a paid invoice can be sent.', 422);
     const row = await this.invoices.resend(invoice);
+    // not in legacy (2026-12-06): invoice resends are audited.
+    await this.audit.log(
+      user,
+      client,
+      'invoice.resent',
+      { type: 'App\\Models\\Invoice', id: row.id },
+      { number: row.number, delivery_error: row.delivery_error !== null },
+    );
     return ok(
       { id: Number(row.id), number: row.number, ...deliveryState(row, true) },
       row.delivery_error
@@ -374,6 +398,7 @@ export class SchoolBillingController {
   @Post('super/billing/schools/:school/grant')
   async manualGrant(
     @CurrentUser() user: users,
+    @Client() client: ClientInfo,
     @Param('school') raw: string,
     @Body() body: unknown,
   ) {
@@ -394,6 +419,10 @@ export class SchoolBillingController {
     const end = today();
     end.setUTCDate(end.getUTCDate() + Math.trunc(Number(data.days)));
     const now = new Date();
+    const amount = Math.trunc(Number(data.amount_paise));
+    // not in legacy (2026-12-06): the amount entered includes GST at the school rate.
+    const bps = await this.billing.gstBps('school');
+    const tax = phpRound((amount * bps) / (10000 + bps));
 
     const [grant] = await this.db
       .insert(paymentsTable)
@@ -401,9 +430,12 @@ export class SchoolBillingController {
         school_id: school.id,
         gateway: 'manual',
         plan,
-        amount_paise: BigInt(Math.trunc(Number(data.amount_paise))),
+        amount_paise: BigInt(amount),
+        tax_rate_bps: bps,
+        tax_paise: BigInt(tax),
         currency: 'INR',
         status: 'paid',
+        paid_at: now, // not in legacy (2026-12-06)
         period_start: start,
         period_end: end,
         meta: phpJsonEncode({
@@ -416,6 +448,20 @@ export class SchoolBillingController {
       .returning();
     // not in legacy (2026-12-05): a grant with an amount received gets a (manual) invoice.
     await this.invoices.issueForSchoolPaymentSafe(grant, true);
+    // not in legacy (2026-12-06): money actions are audited.
+    await this.audit.log(
+      user,
+      client,
+      'billing.manual_grant',
+      { type: 'App\\Models\\Payment', id: grant.id },
+      {
+        school_id: Number(school.id),
+        plan,
+        amount_paise: amount,
+        period: { start: dateString(start), end: dateString(end) },
+        note: data.note ?? null,
+      },
+    );
 
     const changed = dirtyFields(school, {
       plan,

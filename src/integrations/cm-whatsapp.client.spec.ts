@@ -10,6 +10,7 @@ const CFG: WhatsappConfig = {
   sender: '+91 91334 56737',
   test_template: 'hello_bodhira',
   invite_template: null,
+  invite_app_link: false,
   payment_template: null,
   invoice_template: null,
   language: 'en',

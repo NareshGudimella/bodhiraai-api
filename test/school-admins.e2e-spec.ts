@@ -171,6 +171,12 @@ describe('School Admin accounts (e2e)', () => {
     expect(row).toMatchObject({ role: 'admin', school_id: schoolA.id });
 
     const res2 = await login(email('new'), 'Secret-123').expect(200);
+    // not in legacy (2026-12-06): the password the Super Admin set is temporary.
+    expect(row!.must_change_password).toBe(true);
+    await db
+      .update(users)
+      .set({ must_change_password: false })
+      .where(eq(users.id, row!.id));
     const me = await http()
       .get('/api/v1/admin/home')
       .set({

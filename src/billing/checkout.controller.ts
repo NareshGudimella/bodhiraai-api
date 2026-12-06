@@ -154,6 +154,14 @@ export class CheckoutController {
 
     // security: not in legacy: no payment is taken here, so production refuses unless the panel allows demo checkout.
     await this.billing.assertDemoBilling();
+    // not in legacy (2026-12-06): GST at the individual rate, and an invoice, as on the other paid paths.
+    const planRow = await this.db.query.plans.findFirst({
+      where: eq(plansTable.key, key),
+      orderBy: [asc(plansTable.id)],
+    });
+    const base = planRow ? pricePaiseFor(planRow, cycle) : plan[cycle] * 100;
+    const bps = await this.billing.gstBps('individual');
+    const tax = gstOn(base, bps);
     const [sub] = await this.db
       .insert(subscriptionsTable)
       .values({
@@ -176,11 +184,17 @@ export class CheckoutController {
       .returning();
 
     // not in legacy (2026-12-05): demo activations are on the payment status dashboard too.
-    await this.individual.recordPaid(sub, key, plan[cycle] * 100, {
+    const paymentId = await this.individual.recordPaid(sub, key, base + tax, {
       gateway: 'demo',
       orderId: null,
       paymentId: null,
+      tax: { bps, paise: tax },
     });
+    if (planRow)
+      await this.invoices.markPaid(
+        await this.invoices.issue(sub, planRow, cycle, user, bps),
+        paymentId,
+      );
     let msg = `✅ ${plan.name} (${cycle}) active.`;
     if (!gateway.isConfigured()) {
       msg +=

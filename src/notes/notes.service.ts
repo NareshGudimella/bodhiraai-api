@@ -488,24 +488,4 @@ export class NotesService {
       .limit(500);
     return { classIds, items: rows.map((r) => this.resource(r)) };
   }
-
-  /** One published note of the student's classes (fresh signed link); 404 / 403 like an assignment. */
-  async studentNote(student: users, id: bigint) {
-    const n = await this.db.query.study_notes.findFirst({
-      where: and(eq(study_notes.id, id), isNull(study_notes.deleted_at)),
-    });
-    if (!n) throw modelNotFound('StudyNote', id);
-    const mine = await this.db.query.class_student.findFirst({
-      where: and(
-        eq(class_student.student_id, student.id),
-        eq(class_student.class_id, n.class_id),
-      ),
-      columns: { id: true },
-      orderBy: [asc(class_student.id)],
-    });
-    if (!n.is_published || !mine) throw forbidden();
-    return this.resource(
-      (await this.select().where(eq(study_notes.id, n.id)))[0],
-    );
-  }
 }

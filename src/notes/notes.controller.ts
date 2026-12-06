@@ -60,11 +60,6 @@ export class NotesController {
     return paginated(await this.notes.list(user, q));
   }
 
-  @Get(':note')
-  async show(@CurrentUser() user: users, @Param('note') raw: string) {
-    return ok(await this.notes.show(user, routeId(raw, 'StudyNote')));
-  }
-
   /** Multipart: `file` (pdf, doc(x), ppt(x), xls(x), jpg/png/webp; documents 50 MB, images 10 MB) plus the fields above. */
   @Post()
   @RateLimit(20, 'user') // not in legacy (2026-12-05): counted before the upload is buffered
@@ -141,11 +136,6 @@ export class StudentNotesController {
   @Get()
   async index(@CurrentUser() user: users, @Query() q: NoteFilters) {
     return ok((await this.notes.forStudent(user, q)).items);
-  }
-
-  @Get(':note')
-  async show(@CurrentUser() user: users, @Param('note') raw: string) {
-    return ok(await this.notes.studentNote(user, routeId(raw, 'StudyNote')));
   }
 }
 

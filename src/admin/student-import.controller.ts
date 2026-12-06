@@ -83,6 +83,8 @@ export class StudentImportController {
       rows: rows.length,
       imported: out.summary.imported,
       failed: out.summary.failed,
+      // not in legacy (2026-12-06): how many invites the import sent.
+      invites_sent: out.results.filter((r) => r.student?.invite_url).length,
     });
     return ok(
       out,

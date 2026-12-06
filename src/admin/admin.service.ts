@@ -570,6 +570,8 @@ export class AdminService {
       fields.branch_id = await this.resolveBranch(admin, user.role, data);
     const newPassword = typeof data.password === 'string' && data.password;
     if (newPassword) fields.password = await hashPassword(newPassword);
+    // not in legacy (2026-12-06): a password set by someone else is temporary: changed at next sign-in.
+    if (newPassword && user.id !== admin.id) fields.must_change_password = true;
     const [row] = await this.db
       .update(usersTable)
       .set({ ...fields, updated_at: new Date() })

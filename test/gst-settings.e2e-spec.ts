@@ -13,6 +13,7 @@ import { InvoiceService } from '../src/billing/invoice.service';
 import { loadEnv } from '../src/config/env';
 import { DB, type Db } from '../src/db/db';
 import {
+  audit_logs,
   invoices,
   notifications,
   payments,
@@ -43,6 +44,7 @@ describe('Configurable GST (e2e)', () => {
   let subId: bigint;
   let base: number; // individual_basic monthly, paise
   let billingRows: (typeof site_settings.$inferSelect)[];
+  let integrations: ReturnType<typeof stubIntegrations>;
   const orders: { amount: number }[] = [];
   const ids: Record<string, bigint> = {};
   const t: Record<string, string> = {};
@@ -69,7 +71,8 @@ describe('Configurable GST (e2e)', () => {
       moduleRef.createNestApplication<NestExpressApplication>(),
     );
     await app.init();
-    stubIntegrations(app).set('payments', {
+    integrations = stubIntegrations(app);
+    integrations.set('payments', {
       gateway: 'razorpay',
       razorpay_key_id: 'rzp_test_e2e',
       razorpay_key_secret: KEY,
@@ -147,6 +150,15 @@ describe('Configurable GST (e2e)', () => {
   afterAll(async () => {
     if (db) {
       const uids = Object.values(ids);
+      if (uids.length)
+        await db
+          .delete(audit_logs)
+          .where(
+            and(
+              inArray(audit_logs.user_id, uids),
+              eq(audit_logs.action, 'billing.manual_grant'),
+            ),
+          );
       await db
         .delete(invoices)
         .where(
@@ -239,6 +251,78 @@ describe('Configurable GST (e2e)', () => {
         tax_paise: tax,
         total_paise: base + tax,
       });
+      // not in legacy (2026-12-06): the ledger row splits the GST too, and a later
+      // webhook for the paid order only fills in how it was paid.
+      const row = async () =>
+        (await db.query.payments.findFirst({
+          where: eq(payments.gateway_order_id, orderId),
+        }))!;
+      expect(await row()).toMatchObject({
+        status: 'paid',
+        tax_rate_bps: 500,
+        tax_paise: BigInt(tax),
+        method: null,
+      });
+      const raw = JSON.stringify({
+        event: 'payment.captured',
+        payload: {
+          payment: {
+            entity: {
+              id: payId,
+              order_id: orderId,
+              amount: base + tax,
+              method: 'upi',
+            },
+          },
+        },
+      });
+      await http()
+        .post('/webhooks/razorpay')
+        .set('Content-Type', 'application/json')
+        .set('X-Razorpay-Signature', hmac(raw, HOOK))
+        .send(raw)
+        .expect(200);
+      const after = await row();
+      expect(after.method).toBe('upi');
+      expect(after.amount_paise).toBe(BigInt(base + tax));
+    });
+
+    it('demo paywall checkout records GST at the individual rate and issues an invoice', async () => {
+      await setGst({ gst_individual_pct: '5' }, 'accounts').expect(201);
+      integrations.set('payments', { gateway: 'none' });
+      try {
+        await http()
+          .post('/api/v1/billing/paywall/checkout')
+          .set(as('student'))
+          .send({ plan: 'individual_basic', cycle: 'monthly' })
+          .expect(201);
+      } finally {
+        integrations.set('payments', { gateway: 'razorpay' });
+      }
+      const tax = Math.round(base * 0.05);
+      const p = (
+        await db.query.payments.findMany({
+          where: and(
+            eq(payments.user_id, ids.student),
+            eq(payments.gateway, 'demo'),
+          ),
+        })
+      ).sort((a, b) => Number(b.id - a.id))[0];
+      expect(p).toMatchObject({
+        status: 'paid',
+        amount_paise: BigInt(base + tax),
+        tax_rate_bps: 500,
+        tax_paise: BigInt(tax),
+      });
+      const inv = await db.query.invoices.findFirst({
+        where: eq(invoices.payment_id, p.id),
+      });
+      expect(inv).toMatchObject({
+        status: 'paid',
+        amount_paise: BigInt(base),
+        tax_paise: BigInt(tax),
+        total_paise: BigInt(base + tax),
+      });
     });
   });
 
@@ -295,6 +379,64 @@ describe('Configurable GST (e2e)', () => {
         tax_rate_bps: 1800,
         tax_paise: 179982n,
         total_paise: BigInt(total),
+      });
+    });
+
+    it('a manual grant amount includes GST at the school rate; audited', async () => {
+      const grant = (amount: number) =>
+        http()
+          .post(`/api/v1/super/billing/schools/${schoolId}/grant`)
+          .set(as('super_admin'))
+          .send({ plan: 'pro', days: 30, amount_paise: amount, note: 'wire' })
+          .expect(201);
+      const latest = async () =>
+        (
+          await db.query.payments.findMany({
+            where: and(
+              eq(payments.school_id, schoolId),
+              eq(payments.gateway, 'manual'),
+            ),
+          })
+        ).sort((a, b) => Number(b.id - a.id))[0];
+      // The school rate is 18 % (set above).
+      const res = await grant(118000);
+      expect(res.body).toMatchObject({ success: true, data: null });
+      const p = await latest();
+      expect(p).toMatchObject({
+        status: 'paid',
+        amount_paise: 118000n,
+        tax_rate_bps: 1800,
+        tax_paise: 18000n,
+      });
+      expect(p.paid_at).not.toBeNull();
+      expect(
+        await db.query.invoices.findFirst({
+          where: eq(invoices.payment_id, p.id),
+        }),
+      ).toMatchObject({
+        amount_paise: 100000n,
+        tax_paise: 18000n,
+        total_paise: 118000n,
+      });
+      const audit = await db.query.audit_logs.findFirst({
+        where: and(
+          eq(audit_logs.action, 'billing.manual_grant'),
+          eq(audit_logs.subject_id, p.id),
+        ),
+      });
+      expect(audit?.user_id).toBe(ids.super_admin);
+      expect(JSON.parse(audit!.changes!)).toMatchObject({
+        plan: 'pro',
+        amount_paise: 118000,
+        note: 'wire',
+      });
+
+      await setGst({ gst_school_pct: '0' }, 'accounts').expect(201);
+      await grant(50000);
+      expect(await latest()).toMatchObject({
+        amount_paise: 50000n,
+        tax_rate_bps: 0,
+        tax_paise: 0n,
       });
     });
   });

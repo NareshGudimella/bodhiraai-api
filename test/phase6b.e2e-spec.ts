@@ -8,6 +8,7 @@ import { configureApp } from '../src/app.setup';
 import { TokenService } from '../src/auth/token.service';
 import { loadEnv } from '../src/config/env';
 import { and, eq, isNull, ne } from 'drizzle-orm';
+import { SettingsService } from '../src/cms/settings.service';
 import { DB, type Db } from '../src/db/db';
 import { blog_posts, users } from '../src/db/schema';
 
@@ -80,6 +81,36 @@ describe('Marketing site (e2e)', () => {
     expect(body.data.recent_posts.length).toBeLessThanOrEqual(2);
     const home = await get('/site/chrome?path=').expect(200);
     expect(home.body.data.seo.slug).toBe('home');
+  });
+
+  // not in legacy (2026-12-06): Settings → General logo and favicon uploads replace the bundled files.
+  it('maps General logo and favicon uploads onto the bundled files', async () => {
+    const settings = app.get(SettingsService);
+    const keys = ['general.logo_dark', 'general.logo_light', 'general.favicon'];
+    const all = await settings.all();
+    const before = Object.fromEntries(keys.map((k) => [k, all[k] ?? null]));
+    try {
+      await settings.setMany({
+        'general.logo_dark': 'https://cdn.test/logo-dark.png',
+        'general.logo_light': '/assets/img/logo.png', // a seeded default, not an upload
+        'general.favicon': 'https://cdn.test/fav.png',
+      });
+      const { body } = await get('/site/chrome?path=').expect(200);
+      expect(body.data.images).toMatchObject({
+        'assets/img/logo/bodhira-logo-light.png':
+          'https://cdn.test/logo-dark.png',
+        'assets/img/favicon.png': 'https://cdn.test/fav.png',
+        'assets/img/favicon-512.png': 'https://cdn.test/fav.png',
+      });
+      expect(body.data.images['assets/img/logo/bodhira-logo.png']).not.toBe(
+        '/assets/img/logo.png',
+      );
+    } finally {
+      await settings.setMany(before);
+    }
+    // The Brand colours and fonts are gone from Web Studio.
+    const schema = await get('/cms/settings', 'super').expect(200);
+    expect(Object.keys(schema.body.data.schema)).not.toContain('brand');
   });
 
   it('serves the active collections, grouped FAQs and live posts', async () => {

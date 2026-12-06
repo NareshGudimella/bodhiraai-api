@@ -10,7 +10,10 @@ import {
 import { ThrottlerException } from '@nestjs/throttler';
 import { and, eq, lt, sql } from 'drizzle-orm';
 import type { Request, Response } from 'express';
-import type { ClientInfo } from '../common/decorators/client.decorator';
+import {
+  clientInfo,
+  type ClientInfo,
+} from '../common/decorators/client.decorator';
 import { fail } from '../common/http/api-response';
 import { normalizePhone } from '../common/http/rules';
 import { DB, type Db } from '../db/db';
@@ -251,11 +254,8 @@ export class LoginRateLimitAudit implements ExceptionFilter {
           identifier: typeof raw === 'string' ? raw.slice(0, 190) : null,
           device,
         },
-        {
-          ip: req.ip?.replace(/^::ffff:(?=\d+\.\d+\.\d+\.\d+$)/, '') ?? null,
-          userAgent: req.headers['user-agent'] ?? '',
-          referer: null,
-        },
+        // The same address as every other event (@Client(): X-Client-IP behind the proxy, TRUST_PROXY).
+        { ...clientInfo(req), referer: null },
       );
     }
     http.getResponse<Response>().status(429).json(fail('Too Many Attempts.'));

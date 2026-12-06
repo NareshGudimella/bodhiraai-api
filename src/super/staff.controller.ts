@@ -138,6 +138,8 @@ export class StaffController {
         role: data.role as string,
         status: 'active',
         password: await hashPassword(data.password as string),
+        // not in legacy (2026-12-06): a password set by someone else is temporary: changed at next sign-in.
+        must_change_password: true,
         created_at: now,
         updated_at: now,
       })
@@ -149,6 +151,13 @@ export class StaffController {
       { type: USER_MODEL, id: row.id },
       { role: row.role, email: row.email },
     );
+    await this.audit.log(
+      actor,
+      client,
+      'user.password_set',
+      { type: USER_MODEL, id: row.id },
+      { via: 'staff.created' },
+    ); // not in legacy (2026-12-06)
     return ok(staffResource(row), 'Staff account created.');
   }
 
@@ -177,6 +186,7 @@ export class StaffController {
         role: data.role as string,
         ...(newPassword && {
           password: await hashPassword(data.password as string),
+          must_change_password: true, // not in legacy (2026-12-06)
         }),
         updated_at: new Date(),
       })
@@ -196,6 +206,14 @@ export class StaffController {
         password_changed: newPassword,
       },
     );
+    if (newPassword)
+      await this.audit.log(
+        actor,
+        client,
+        'user.password_set',
+        { type: USER_MODEL, id: row.id },
+        { via: 'staff.updated' },
+      ); // not in legacy (2026-12-06)
     return ok(staffResource(row), 'Staff account updated.');
   }
 

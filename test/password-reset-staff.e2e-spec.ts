@@ -266,6 +266,21 @@ describe('Branch creation and staff password resets (e2e)', () => {
             .set(as('super'))
         ).status,
       ).toBe(200);
+      // not in legacy (2026-12-06): both are audited.
+      const logged = await db
+        .select({ action: audit_logs.action })
+        .from(audit_logs)
+        .where(
+          and(
+            eq(audit_logs.user_id, ids.super),
+            eq(audit_logs.subject_id, BigInt(id)),
+            like(audit_logs.action, 'branch.%'),
+          ),
+        );
+      expect(logged.map((r) => r.action).sort()).toEqual([
+        'branch.created',
+        'branch.deleted',
+      ]);
     });
   });
 
@@ -368,7 +383,7 @@ describe('Branch creation and staff password resets (e2e)', () => {
       };
       expect(body.data.user.must_change_password).toBe(true);
       const bearer = { Authorization: `Bearer ${body.data.token}` };
-      // The API stays usable; the clients force the change.
+      // /auth/me stays open (the clients show the change screen); other routes answer 403 password_change_required.
       expect((await http().get('/api/v1/auth/me').set(bearer)).status).toBe(
         200,
       );

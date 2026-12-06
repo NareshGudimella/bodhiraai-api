@@ -20,6 +20,12 @@ const INVITE_DAYS = 7;
 const webUrl = () =>
   (process.env.WEB_URL ?? 'http://localhost:3000').replace(/\/$/, '');
 
+/** The institute's app link (…/get-app/<slug>), else the site's /get-app. */
+const appUrl = (loginUrl: string | null) =>
+  loginUrl
+    ? loginUrl.replace(/\/login\/([^/]+)$/, '/get-app/$1')
+    : `${(process.env.WEB_URL ?? 'http://localhost:3000').replace(/\/$/, '')}/get-app`;
+
 /** `ra***@gmail.com`: enough to recognise the address, not to read it. */
 export const maskEmail = (e: string | null) =>
   e ? e.replace(/^(.{1,2}).*(@.*)$/, '$1***$2') : null;
@@ -156,6 +162,9 @@ export class StudentInviteService {
             '',
             `This link expires in ${INVITE_DAYS} days.`,
             ...(loginUrl ? ['', `Next time, sign in at ${loginUrl}`] : []),
+            // not in legacy (2026-12-06): the install link (phones go to their store).
+            '',
+            `Get the app: ${appUrl(loginUrl)}`,
           ].join('\n'),
         })
         .then(() => mark('sent_email_at'))
@@ -166,7 +175,13 @@ export class StudentInviteService {
         );
     if (sent.whatsapp && cfg && template && s.phone)
       await this.whatsapp
-        .sendTemplate(cfg, s.phone, template, [s.name, school, url])
+        .sendTemplate(cfg, s.phone, template, [
+          s.name,
+          school,
+          url,
+          // not in legacy (2026-12-06): only when the approved template has {{4}}.
+          ...(cfg.invite_app_link ? [appUrl(loginUrl)] : []),
+        ])
         .then(() => mark('sent_whatsapp_at'))
         .catch((e: unknown) =>
           this.logger.error(

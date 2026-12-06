@@ -10,6 +10,8 @@ import {
   Post,
 } from '@nestjs/common';
 import { CurrentUser, Roles } from '../common/decorators/auth.decorators';
+import { Client, type ClientInfo } from '../common/decorators/client.decorator';
+import { AuditService } from '../cms/audit.service';
 import { ok } from '../common/http/api-response';
 import { laravelValidate } from '../common/http/laravel-validator';
 import { Role, RoleGroups } from '../common/roles';
@@ -21,6 +23,8 @@ import {
   branchResource,
 } from '../admin/branches.service';
 import { SuperService } from './super.service';
+
+const BRANCH_MODEL = 'App\\Models\\Branch';
 
 /**
  * not in legacy: /api/v1/super/schools/:school/branches, an institution's
@@ -34,6 +38,7 @@ export class SchoolBranchesController {
     private readonly sup: SuperService,
     private readonly branches: BranchesService,
     @Inject(DB) private readonly db: Db,
+    private readonly audit: AuditService,
   ) {}
 
   @Get()
@@ -50,15 +55,22 @@ export class SchoolBranchesController {
   @Post()
   async create(
     @CurrentUser() user: users,
+    @Client() client: ClientInfo,
     @Param('school') raw: string,
     @Body() body: unknown,
   ) {
     const school = await this.sup.findSchool(raw, user);
     const data = await laravelValidate(this.db, body, BRANCH_RULES);
-    return ok(
-      branchResource(await this.branches.create(school, data)),
-      'Branch created.',
+    const b = await this.branches.create(school, data);
+    // not in legacy (2026-12-06): branch create/delete are audited.
+    await this.audit.log(
+      user,
+      client,
+      'branch.created',
+      { type: BRANCH_MODEL, id: b.id },
+      { school_id: Number(school.id), name: b.name },
     );
+    return ok(branchResource(b), 'Branch created.');
   }
 
   @Get(':branch')
@@ -105,11 +117,20 @@ export class SchoolBranchesController {
   @Delete(':branch')
   async remove(
     @CurrentUser() user: users,
+    @Client() client: ClientInfo,
     @Param('school') raw: string,
     @Param('branch') branch: string,
   ) {
     const school = await this.sup.findSchool(raw, user);
-    await this.branches.remove(await this.branches.find(school, branch));
+    const b = await this.branches.find(school, branch);
+    await this.branches.remove(b);
+    await this.audit.log(
+      user,
+      client,
+      'branch.deleted',
+      { type: BRANCH_MODEL, id: b.id },
+      { school_id: Number(school.id), name: b.name },
+    ); // not in legacy (2026-12-06)
     return ok(null, 'Branch deleted.');
   }
 }

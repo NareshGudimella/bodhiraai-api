@@ -144,7 +144,13 @@ export class IndividualPayments {
     sub: subscriptions,
     planKey: string,
     totalPaise: number,
-    o: { gateway: string; orderId: string | null; paymentId: string | null },
+    o: {
+      gateway: string;
+      orderId: string | null;
+      paymentId: string | null;
+      /** not in legacy (2026-12-06): the GST in the total, so the ledger splits it like school payments. */
+      tax: { bps: number; paise: number };
+    },
   ) {
     const now = new Date();
     const row = o.orderId ? await this.byOrder(o.orderId) : null;
@@ -153,6 +159,8 @@ export class IndividualPayments {
       subscription_id: sub.id,
       plan: planKey,
       amount_paise: BigInt(totalPaise),
+      tax_rate_bps: o.tax.bps,
+      tax_paise: BigInt(o.tax.paise),
       status: 'paid',
       failure_reason: null,
       paid_at: row?.paid_at ?? now,
@@ -262,6 +270,7 @@ export class IndividualPayments {
       gateway: o.verified ? 'razorpay' : 'demo',
       orderId: o.verified && typeof orderId === 'string' ? orderId : null,
       paymentId: o.verified && typeof paymentId === 'string' ? paymentId : null,
+      tax: { bps: o.bps, paise: Number(issued.tax_paise) },
     });
     return this.invoices.markPaid(issued, paymentRow);
   }

@@ -198,6 +198,14 @@ describe('Roles, institutions and branches (e2e)', () => {
         })
         .expect(200);
       t.newsales = login.body.data.token;
+      // not in legacy (2026-12-06): a password the Super Admin set must be changed first.
+      expect(login.body.data.user.must_change_password).toBe(true);
+      const blocked = await get('newsales', '/super/schools').expect(403);
+      expect(blocked.body.code).toBe('password_change_required');
+      await db
+        .update(users)
+        .set({ must_change_password: false })
+        .where(eq(users.id, BigInt(staffId)));
       await get('newsales', '/super/schools').expect(200);
     });
 
@@ -257,6 +265,7 @@ describe('Roles, institutions and branches (e2e)', () => {
         'staff.created',
         'staff.toggled',
         'staff.updated',
+        'user.password_set', // not in legacy (2026-12-06)
       ]);
       expect(logs.map((l) => l.changes).join('')).not.toContain(PASSWORD);
     });

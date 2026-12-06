@@ -7,6 +7,7 @@ import { and, eq, gt, inArray, like, max, or } from 'drizzle-orm';
 import request from 'supertest';
 import { AppModule } from '../src/app.module';
 import { configureApp } from '../src/app.setup';
+import { SessionCleanup } from '../src/auth/session-cleanup';
 import { TokenService } from '../src/auth/token.service';
 import { USER_MORPH } from '../src/billing/billing.constants';
 import { loadEnv } from '../src/config/env';
@@ -714,5 +715,23 @@ describe('Payment status dashboard (e2e)', () => {
     it('needs a sign-in', async () => {
       await http().get('/api/v1/super/payments/dashboard').expect(401);
     });
+  });
+
+  it('cleanup purges webhook deliveries older than 180 days', async () => {
+    const at = (days: number) => new Date(Date.now() - days * 86_400_000);
+    const ev = (order: string, days: number) => ({
+      gateway: 'razorpay',
+      event: 'payment.captured',
+      order_id: `order_ps${tag}-${order}`,
+      signature_ok: true,
+      outcome: 'applied',
+      created_at: at(days),
+    });
+    await db.insert(payment_events).values([ev('old', 181), ev('kept', 179)]);
+    await app.get(SessionCleanup).purgePaymentEvents();
+    const left = await db.query.payment_events.findMany({
+      where: like(payment_events.order_id, `order_ps${tag}-%`),
+    });
+    expect(left.map((r) => r.order_id)).toEqual([`order_ps${tag}-kept`]);
   });
 });

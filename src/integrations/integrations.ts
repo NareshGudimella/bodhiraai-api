@@ -71,6 +71,12 @@ export const PROVIDERS = {
     test_template: { rules: [...str(100), 'regex:/^[a-z0-9_]+$/'] },
     /** not in legacy (2026-12-05): the student invite template; body variables {{1}} name, {{2}} school, {{3}} link. */
     invite_template: { rules: [...str(100), 'regex:/^[a-z0-9_]+$/'] },
+    /** not in legacy (2026-12-06): the invite template also has {{4}}, the app install link. */
+    invite_app_link: {
+      type: 'bool',
+      rules: ['nullable', 'boolean'],
+      default: false,
+    },
     /** not in legacy (2026-12-05): payment confirmation; body variables {{1}} name, {{2}} amount with ₹, {{3}} plan, {{4}} invoice number. */
     payment_template: { rules: [...str(100), 'regex:/^[a-z0-9_]+$/'] },
     /** not in legacy (2026-12-05): the invoice; body variables {{1}} name, {{2}} invoice number, {{3}} amount, {{4}} download link. */
@@ -152,6 +158,7 @@ export interface WhatsappConfig {
   sender: S;
   test_template: S;
   invite_template: S;
+  invite_app_link: boolean;
   payment_template: S;
   invoice_template: S;
   language: S;

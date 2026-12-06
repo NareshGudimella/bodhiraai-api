@@ -53,6 +53,8 @@ export class SchoolAdminsService {
         role: Role.Admin,
         status: 'active',
         password: await hashPassword(data.password as string),
+        // not in legacy (2026-12-06): a password set by the Super Admin is temporary: changed at next sign-in.
+        must_change_password: true,
         created_at: now,
         updated_at: now,
       })

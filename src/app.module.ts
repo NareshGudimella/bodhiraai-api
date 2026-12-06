@@ -10,6 +10,7 @@ import { BillingModule } from './billing/billing.module';
 import { ChatModule } from './chat/chat.module';
 import { CmsModule } from './cms/cms.module';
 import { RateLimiterModule } from './common/rate-limiter';
+import { PasswordChangeGuard } from './common/guards/password-change.guard';
 import { RouteBindingGuard } from './common/guards/route-binding.guard';
 import { RolesGuard } from './common/guards/roles.guard';
 import { TokenAuthGuard } from './common/guards/token-auth.guard';
@@ -69,6 +70,8 @@ import { ReportsModule } from './reports/reports.module';
   providers: [
     // Order matters: authenticate → authorize role. Rate limits are per route.
     { provide: APP_GUARD, useClass: TokenAuthGuard },
+    // not in legacy (2026-12-06): a temporary password must be changed first.
+    { provide: APP_GUARD, useClass: PasswordChangeGuard },
     { provide: APP_GUARD, useClass: RolesGuard },
     // Last: slugs and public ids in route params become ids for everything after.
     { provide: APP_GUARD, useClass: RouteBindingGuard },

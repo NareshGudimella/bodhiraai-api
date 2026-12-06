@@ -360,10 +360,6 @@ describe('Study notes (e2e)', () => {
       .expect(200);
     expect(hidden.body.data).toEqual([]);
     await http()
-      .get(`/api/v1/student/notes/${noteId}`)
-      .set(as('s1'))
-      .expect(403);
-    await http()
       .get(`/api/v1/parent/children/${u.s1.id}/notes`)
       .set(as('parent'))
       .expect(200)
@@ -418,11 +414,8 @@ describe('Study notes (e2e)', () => {
       .set(as('s1'))
       .expect(200);
     expect(found.body.data).toHaveLength(1);
-    const one = await http()
-      .get(`/api/v1/student/notes/${notePublic}`)
-      .set(as('s1'))
-      .expect(200);
-    const file = new URL(one.body.data.file_url);
+    expect(found.body.data[0].public_id).toBe(notePublic);
+    const file = new URL(found.body.data[0].file_url);
     const dl = await http()
       .get(file.pathname + file.search)
       .buffer(true)
@@ -438,10 +431,6 @@ describe('Study notes (e2e)', () => {
       (await http().get('/api/v1/student/notes').set(as('s2')).expect(200)).body
         .data,
     ).toEqual([]);
-    await http()
-      .get(`/api/v1/student/notes/${noteId}`)
-      .set(as('s2'))
-      .expect(403);
     const kids = await http()
       .get(`/api/v1/parent/children/${u.s1.id}/notes`)
       .set(as('parent'))
@@ -468,7 +457,6 @@ describe('Study notes (e2e)', () => {
     expect(await ids('bm2')).toEqual([]);
     expect(await ids('admin2')).toEqual([]);
     for (const who of ['other', 'bm2', 'admin2']) {
-      await http().get(`/api/v1/notes/${noteId}`).set(as(who)).expect(403);
       await http()
         .post(`/api/v1/notes/${noteId}`)
         .set(as(who))
@@ -524,7 +512,7 @@ describe('Study notes (e2e)', () => {
     expect(bm.body.data.file_type).toBe('docx');
     // a teacher sees their own only, so the admin's note is not theirs
     await http()
-      .get(`/api/v1/notes/${adminNote.body.data.id}`)
+      .delete(`/api/v1/notes/${adminNote.body.data.id}`)
       .set(as('teacher'))
       .expect(403);
     // filters
@@ -579,6 +567,11 @@ describe('Study notes (e2e)', () => {
       .delete(`/api/v1/notes/${noteId}`)
       .set(as('teacher'))
       .expect(200);
+    await http()
+      .delete(`/api/v1/notes/${noteId}`)
+      .set(as('teacher'))
+      .expect(404);
+    // not in legacy (2026-12-06): the single-note reads are gone (the clients use the lists).
     await http().get(`/api/v1/notes/${noteId}`).set(as('teacher')).expect(404);
     await http()
       .get(`/api/v1/student/notes/${noteId}`)

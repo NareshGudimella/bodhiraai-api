@@ -3,10 +3,11 @@ process.env.TZ = 'UTC';
 import { Test } from '@nestjs/testing';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import request from 'supertest';
-import { and, eq, inArray } from 'drizzle-orm';
+import { and, eq, inArray, like, ne } from 'drizzle-orm';
 import { AppModule } from '../src/app.module';
 import { configureApp } from '../src/app.setup';
 import { hashPassword } from '../src/auth/password';
+import { SessionCleanup } from '../src/auth/session-cleanup';
 import { TokenService } from '../src/auth/token.service';
 import { loadEnv } from '../src/config/env';
 import { DB, type Db } from '../src/db/db';
@@ -181,6 +182,8 @@ describe('Student invites and onboarding (e2e)', () => {
     expect(m.subject).toBe(`You're invited to Bodhira AI · Invite ${tag}`);
     expect(m.text).toContain(url);
     expect(m.text).toContain('This link expires in 7 days.');
+    // not in legacy (2026-12-06): the install link (no branded page here: the site's own).
+    expect(m.text).toMatch(/Get the app: https?:\/\/\S+\/get-app$/m);
     // Only the hash is stored.
     const rows = await db
       .select()
@@ -189,6 +192,36 @@ describe('Student invites and onboarding (e2e)', () => {
     expect(rows).toHaveLength(1);
     expect(rows[0].token_hash).not.toContain(student.token);
     expect(rows[0].sent_email_at).not.toBeNull();
+    // not in legacy (2026-12-06): the admin sees when it was sent; the send is audited.
+    const invite = {
+      sent_email_at: expect.any(String),
+      sent_whatsapp_at: null,
+      expires_at: expect.any(String),
+    };
+    const detail = await http()
+      .get(`/api/v1/admin/users/${student.id}`)
+      .set(as('admin'))
+      .expect(200);
+    expect(detail.body.data.invite).toEqual(invite);
+    const list = await http()
+      .get('/api/v1/admin/users')
+      .query({ role: 'student', per_page: 100 })
+      .set(as('admin'))
+      .expect(200);
+    expect(
+      (list.body.data as { id: number; invite: unknown }[]).find(
+        (u) => u.id === student.id,
+      )?.invite,
+    ).toEqual(invite);
+    expect(
+      await db.$count(
+        audit_logs,
+        and(
+          eq(audit_logs.action, 'user.invite_sent'),
+          eq(audit_logs.subject_id, BigInt(student.id)),
+        ),
+      ),
+    ).toBe(1);
     // 1 of 4 seats.
     const seats = await http()
       .get('/api/v1/admin/users/seats')
@@ -332,6 +365,16 @@ describe('Student invites and onboarding (e2e)', () => {
       .from(student_invites)
       .where(eq(student_invites.user_id, BigInt(id)));
     expect(rows.filter((x) => !x.revoked_at && !x.used_at)).toHaveLength(1);
+    // not in legacy (2026-12-06): audited.
+    expect(
+      await db.$count(
+        audit_logs,
+        and(
+          eq(audit_logs.action, 'user.invite_resent'),
+          eq(audit_logs.subject_id, BigInt(id)),
+        ),
+      ),
+    ).toBe(1);
     // Copy link (notify: false): a fresh working link, nothing sent.
     mail.mockClear();
     const quiet = await http()
@@ -390,6 +433,25 @@ describe('Student invites and onboarding (e2e)', () => {
       `Invite ${tag}`,
       res.body.data.invite.url,
     ]);
+    // not in legacy (2026-12-06): with {{4}} switched on, the app link goes too.
+    integrations.set('whatsapp', {
+      enabled: true,
+      api_key: 'k',
+      namespace: 'ns',
+      invite_template: 'student_invite',
+      invite_app_link: true,
+    });
+    wa.mockClear();
+    await http()
+      .post(`/api/v1/admin/users/${res.body.data.id}/invite`)
+      .set(as('admin'))
+      .expect(200);
+    integrations.reset('whatsapp');
+    for (let i = 0; i < 50 && !wa.mock.calls.length; i++)
+      await new Promise((r) => setTimeout(r, 20));
+    const again = wa.mock.calls[0][3] as string[];
+    expect(again).toHaveLength(4);
+    expect(again[3]).toMatch(/^https?:\/\/\S+\/get-app$/);
     // Seats: 4 of 4 used now, the next one is refused.
     const full = await create('admin', { grade: '9' });
     expect(full.status).toBe(422);
@@ -507,6 +569,8 @@ describe('Student invites and onboarding (e2e)', () => {
         .set(as('admin'))
         .expect(200);
       expect(detail.body.data.parent_contact_requests).toHaveLength(1);
+      // not in legacy (2026-12-06): who handled it (nobody yet).
+      expect(detail.body.data.parent_contact_requests[0].handled_by).toBeNull();
       const reqId = detail.body.data.parent_contact_requests[0].id;
 
       const admin = await db.query.users.findFirst({
@@ -540,6 +604,15 @@ describe('Student invites and onboarding (e2e)', () => {
         .get(`/api/v1/admin/users/${student.id}`)
         .set(as('admin'));
       expect(after.body.data.parent_contact_requests).toHaveLength(0);
+      const logged = await db.query.audit_logs.findFirst({
+        where: and(
+          eq(audit_logs.action, 'parent_contact.status_changed'),
+          eq(audit_logs.subject_id, BigInt(reqId)),
+        ),
+      });
+      expect(logged?.changes).toBe(
+        '{"status":"dismissed","previous_status":"pending"}',
+      );
     });
 
     it('completes onboarding', async () => {
@@ -610,5 +683,50 @@ describe('Student invites and onboarding (e2e)', () => {
       .expect(200);
     expect(old.body.data.results[0].student.password).toBeTruthy();
     expect(old.body.data.results[0].student.invite_url).toBeNull();
+  });
+
+  it('cleanup purges invites revoked or expired over 90 days ago, never a live one', async () => {
+    const owner = await db.query.users.findFirst({
+      where: eq(users.email, email('admin')),
+    });
+    const day = 86_400_000;
+    const mk = (extra: Partial<typeof student_invites.$inferInsert>) =>
+      db
+        .insert(student_invites)
+        .values({
+          user_id: owner!.id,
+          token_hash: `purge-${tag}-${Math.random()}`,
+          expires_at: new Date(Date.now() + 7 * day),
+          created_at: new Date(),
+          ...extra,
+        })
+        .returning({ id: student_invites.id });
+    const [old] = await mk({ expires_at: new Date(Date.now() - 91 * day) });
+    const [revoked] = await mk({ revoked_at: new Date(Date.now() - 91 * day) });
+    const [recent] = await mk({
+      revoked_at: new Date(Date.now() - 10 * day),
+    });
+    // The live one belongs to another user (one live invite per user).
+    const other = await db.query.users.findFirst({
+      where: and(
+        eq(users.school_id, schoolId),
+        ne(users.id, owner!.id),
+        eq(users.status, 'active'), // no live invite of its own
+      ),
+    });
+    const [live] = await mk({ user_id: other!.id });
+    await app.get(SessionCleanup).purgeInvites();
+    const left = (
+      await db
+        .select({ id: student_invites.id })
+        .from(student_invites)
+        .where(like(student_invites.token_hash, `purge-${tag}-%`))
+    ).map((r) => r.id);
+    expect(left).not.toContain(old.id);
+    expect(left).not.toContain(revoked.id);
+    expect(left).toEqual(expect.arrayContaining([recent.id, live.id]));
+    await db
+      .delete(student_invites)
+      .where(like(student_invites.token_hash, `purge-${tag}-%`));
   });
 });

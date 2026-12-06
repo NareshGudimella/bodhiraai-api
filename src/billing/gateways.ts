@@ -211,7 +211,19 @@ abstract class Gateway {
     // switch is one conditional UPDATE, so a re-sent `payment.captured`, the
     // `order.paid` that follows it, or two parallel deliveries can't extend
     // the school's plan again.
-    if (payment.status === 'paid') return payment;
+    if (payment.status === 'paid') {
+      // not in legacy (2026-12-06): the student's browser completed it first (no method then); keep how it was paid.
+      if (method && !payment.method) {
+        await this.db
+          .update(paymentsTable)
+          .set({ method, updated_at: now })
+          .where(
+            and(eq(paymentsTable.id, payment.id), isNull(paymentsTable.method)),
+          );
+        return { ...payment, method };
+      }
+      return payment;
+    }
     const [claimed] = await this.db
       .update(paymentsTable)
       .set({ ...changed, status: 'paid', updated_at: now })

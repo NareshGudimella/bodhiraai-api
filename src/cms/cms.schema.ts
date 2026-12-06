@@ -53,23 +53,22 @@ export const SETTINGS_SCHEMA: Record<
     fields: [
       { key: 'site_name', label: 'Site name', type: 'text' },
       { key: 'tagline', label: 'Tagline', type: 'text' },
-      { key: 'logo_light', label: 'Logo (light bg)', type: 'image' },
-      { key: 'logo_dark', label: 'Logo (dark bg)', type: 'image' },
-      { key: 'favicon', label: 'Favicon', type: 'image' },
+      // not in legacy (2026-12-06): uploads here replace the site's logos and favicon (see SiteController.chrome).
+      {
+        key: 'logo_light',
+        label: 'Logo for light backgrounds',
+        type: 'image',
+      },
+      {
+        key: 'logo_dark',
+        label: 'Logo for dark backgrounds (header, footer, sign-in)',
+        type: 'image',
+      },
+      { key: 'favicon', label: 'Favicon (square)', type: 'image' },
       { key: 'default_og', label: 'Default OG image', type: 'image' },
     ],
   },
-  brand: {
-    label: 'Brand',
-    icon: 'fa-palette',
-    fields: [
-      { key: 'primary_color', label: 'Primary color', type: 'color' },
-      { key: 'secondary_color', label: 'Secondary color', type: 'color' },
-      { key: 'accent_color', label: 'Accent color', type: 'color' },
-      { key: 'font_display', label: 'Display font', type: 'text' },
-      { key: 'font_body', label: 'Body font', type: 'text' },
-    ],
-  },
+  // Removed 2026-12-06 (legacy never applied them either): Brand colours and fonts. The site's look is fixed in its stylesheet.
   contact: {
     label: 'Contact',
     icon: 'fa-address-book',
@@ -171,7 +170,7 @@ export const SETTINGS_SCHEMA: Record<
       },
       {
         key: 'seal_image',
-        label: 'Seal image (Image for Signature)',
+        label: 'Seal image (Image for Signature; empty uses the built-in one)',
         type: 'image',
       },
       {

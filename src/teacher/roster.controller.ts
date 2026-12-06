@@ -22,6 +22,8 @@ import {
   PROFILE_RULES,
 } from '../account/account.controller';
 import { CurrentUser, Roles } from '../common/decorators/auth.decorators';
+import { Client, type ClientInfo } from '../common/decorators/client.decorator';
+import { AuditService } from '../cms/audit.service';
 import { ok } from '../common/http/api-response';
 import { routeId } from '../common/http/laravel';
 import { laravelValidate } from '../common/http/laravel-validator';
@@ -79,7 +81,24 @@ export class RosterController {
     private readonly teachers: TeacherService,
     private readonly roster: RosterService,
     private readonly storage: StorageService,
+    private readonly audit: AuditService,
   ) {}
+
+  /** not in legacy (2026-12-06): a password the teacher set is audited (never the password). */
+  private async auditPassword(
+    user: users,
+    client: ClientInfo,
+    student: users,
+    via: string,
+  ) {
+    await this.audit.log(
+      user,
+      client,
+      'user.password_set',
+      { type: 'App\\Models\\User', id: student.id },
+      { via },
+    );
+  }
 
   private async input(
     data: Record<string, unknown>,
@@ -124,6 +143,7 @@ export class RosterController {
   @UseInterceptors(FileInterceptor('avatar', uploadOptions(12)))
   async add(
     @CurrentUser() user: users,
+    @Client() client: ClientInfo,
     @Param('class') raw: string,
     @Body() body: unknown,
     @UploadedFile() avatar?: IncomingFile,
@@ -143,6 +163,8 @@ export class RosterController {
       c,
       await this.input(data, avatar),
     );
+    if (data.password)
+      await this.auditPassword(user, client, student, 'teacher.roster.create');
     return ok(
       rosterRow(student, (data.roll_no as string | null) ?? null),
       `✓ ${student.name} added to ${classLabel(c)}.`,
@@ -155,6 +177,7 @@ export class RosterController {
   @UseInterceptors(FileInterceptor('avatar', uploadOptions(12)))
   async update(
     @CurrentUser() user: users,
+    @Client() client: ClientInfo,
     @Param('class') classRaw: string,
     @Param('student') studentRaw: string,
     @Body() body: unknown,
@@ -178,6 +201,8 @@ export class RosterController {
       student,
       await this.input(data, avatar),
     );
+    if (data.password)
+      await this.auditPassword(user, client, updated, 'teacher.roster.update');
     return ok(
       rosterRow(updated, (data.roll_no as string | null) ?? null),
       `✓ ${updated.name}'s profile updated.`,

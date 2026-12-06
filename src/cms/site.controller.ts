@@ -54,6 +54,13 @@ const liveCount = (c: (column: string) => SQL) =>
 /** Newest live posts first. */
 const NEWEST = [myDesc(blog_posts.published_at), desc(blog_posts.id)];
 
+/** Settings → General image fields → the bundled files they replace. */
+const GENERAL_IMAGES: [string, string[]][] = [
+  ['logo_dark', ['assets/img/logo/bodhira-logo-light.png']],
+  ['logo_light', ['assets/img/logo/bodhira-logo.png']],
+  ['favicon', ['assets/img/favicon.png', 'assets/img/favicon-512.png']],
+];
+
 /**
  * Data for the public marketing site (Phase 6b). Legacy rendered these in
  * Blade: the layout's view composer (menus, social links, recent posts, the
@@ -116,6 +123,13 @@ export class SiteController {
       items(header?.id, true),
       items(footer?.id, false),
     ]);
+    // not in legacy (2026-12-06): an upload in Settings → General replaces the bundled file it names
+    // (and wins over Site Images); the seeded /assets/... values are defaults, not uploads.
+    for (const [key, paths] of GENERAL_IMAGES) {
+      const v = settings[`general.${key}`];
+      if (typeof v === 'string' && /^https?:\/\//i.test(v))
+        for (const p of paths) images[p] = v;
+    }
     return ok({
       settings,
       header_menu: headerItems.map((i) => toModel('menu_items', i)),

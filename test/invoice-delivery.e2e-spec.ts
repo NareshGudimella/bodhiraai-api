@@ -3,7 +3,7 @@ process.env.TZ = 'UTC';
 import { createHmac, randomBytes } from 'node:crypto';
 import { Test } from '@nestjs/testing';
 import type { NestExpressApplication } from '@nestjs/platform-express';
-import { eq, inArray, like, or } from 'drizzle-orm';
+import { and, eq, inArray, like, or } from 'drizzle-orm';
 import request from 'supertest';
 import { AppModule } from '../src/app.module';
 import { configureApp } from '../src/app.setup';
@@ -13,6 +13,7 @@ import { signInvoiceLink } from '../src/billing/invoice-link';
 import { loadEnv } from '../src/config/env';
 import { DB, type Db } from '../src/db/db';
 import {
+  audit_logs,
   invoices,
   notifications,
   parent_student,
@@ -260,6 +261,7 @@ describe('Invoice generation and delivery (e2e)', () => {
       if (schoolId)
         await db.delete(invoices).where(eq(invoices.school_id, schoolId));
       if (uids.length) {
+        await db.delete(audit_logs).where(inArray(audit_logs.user_id, uids));
         await db.delete(invoices).where(inArray(invoices.user_id, uids));
         await db
           .delete(payments)
@@ -545,6 +547,19 @@ describe('Invoice generation and delivery (e2e)', () => {
       expect(i!.whatsapp_sent_at).not.toBeNull();
       expect(i!.delivery_error).toBeNull();
       expect(mails()).toHaveLength(2); // once for each resend: a resend is a full send
+      // not in legacy (2026-12-06): each resend is audited.
+      const resends = await db
+        .select()
+        .from(audit_logs)
+        .where(
+          and(
+            eq(audit_logs.action, 'invoice.resent'),
+            eq(audit_logs.subject_id, i!.id),
+          ),
+        );
+      expect(resends.map((r) => r.user_id).sort()).toEqual(
+        [ids.accounts, ids.super_admin].sort(),
+      );
       // The staff lists show it.
       const list = await http()
         .get(`/api/v1/super/invoices?q=${email('student')}`)

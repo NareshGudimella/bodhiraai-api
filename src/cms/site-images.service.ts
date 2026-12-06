@@ -15,9 +15,12 @@ export const MAIN_IMAGES: Record<string, { path: string; label: string }[]> = {
   Brand: [
     {
       path: 'assets/img/logo/bodhira-logo-light.png',
-      label: 'Logo (header — light, on maroon)',
+      label: 'Logo for dark backgrounds (header, footer, sign-in)',
     },
-    { path: 'assets/img/logo/bodhira-logo.png', label: 'Logo (dark variant)' },
+    {
+      path: 'assets/img/logo/bodhira-logo.png',
+      label: 'Logo for light backgrounds',
+    },
     { path: 'assets/img/favicon.png', label: 'Favicon' },
   ],
   // Not in legacy: photos of the 2026 homepage redesign (bodhiraai-ui public/assets/img/home/).
