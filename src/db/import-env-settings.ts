@@ -61,6 +61,8 @@ export function envSettings(): Record<Provider | 'mail', Values> {
     },
     // Set in the panel only: legacy had no WhatsApp (2026-12-05).
     whatsapp: {},
+    // Set in the panel only (2026-12-06).
+    firebase: {},
     payments: {
       // Legacy: BILLING_GATEWAY, default razorpay; no keys at all = demo mode.
       gateway:

@@ -88,6 +88,19 @@ export const PROVIDERS = {
       default: 'en',
     },
   },
+  /**
+   * not in legacy (2026-12-06): push notifications through Firebase Cloud Messaging
+   * (fcm.client.ts). `service_account` is the JSON key file's content.
+   */
+  firebase: {
+    enabled: { type: 'bool', rules: ['required', 'boolean'], default: false },
+    project_id: {
+      rules: ['required_if:enabled,1', ...str(40), 'regex:/^[a-z0-9-]{4,40}$/'],
+    },
+    service_account: secret(5000),
+    /** Derived from the service account on save (never from input); shown as "Configured · <email>". */
+    client_email: { rules: ['nullable', 'string', 'max:190'] },
+  },
   payments: {
     gateway: {
       rules: ['required', 'in:razorpay,stripe,none'],
@@ -166,6 +179,12 @@ export interface WhatsappConfig {
   verify_template: S;
   language: S;
 }
+export interface FirebaseConfig {
+  enabled: boolean;
+  project_id: S;
+  service_account: S;
+  client_email: S;
+}
 export interface PaymentsConfig {
   gateway: 'razorpay' | 'stripe' | 'none';
   razorpay_merchant_id: S;
@@ -186,6 +205,7 @@ export interface Configs {
   storage: StorageConfig;
   sms: SmsConfig;
   whatsapp: WhatsappConfig;
+  firebase: FirebaseConfig;
   payments: PaymentsConfig;
   ai: AiConfig;
 }
@@ -211,6 +231,10 @@ export function isConfigured<P extends Provider>(p: P, cfg: Configs[P]) {
     case 'whatsapp': {
       const c = cfg as WhatsappConfig;
       return c.enabled && !!c.api_key && !!c.namespace;
+    }
+    case 'firebase': {
+      const c = cfg as FirebaseConfig;
+      return c.enabled && !!c.project_id && !!c.service_account;
     }
     case 'payments': {
       const c = cfg as PaymentsConfig;

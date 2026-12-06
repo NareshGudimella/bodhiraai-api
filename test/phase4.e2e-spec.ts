@@ -722,7 +722,7 @@ describe('School admin and super admin (e2e)', () => {
     expect(body.data.database.tables.length).toBeGreaterThan(0);
     expect(
       body.data.integrations.map((i: { provider: string }) => i.provider),
-    ).toEqual(['storage', 'sms', 'whatsapp', 'payments', 'ai']);
+    ).toEqual(['storage', 'sms', 'whatsapp', 'firebase', 'payments', 'ai']);
     expect(JSON.stringify(body.data)).not.toMatch(/secret|password|api_key/i);
   });
 

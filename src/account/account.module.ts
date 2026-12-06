@@ -3,6 +3,7 @@ import { AuthModule } from '../auth/auth.module';
 import { AccountController } from './account.controller';
 import { ContactVerificationController } from './contact-verification.controller';
 import { ContactVerificationService } from './contact-verification.service';
+import { DevicesController } from './devices.controller';
 import { OnboardingController } from './onboarding.controller';
 
 @Module({
@@ -11,6 +12,7 @@ import { OnboardingController } from './onboarding.controller';
     AccountController,
     OnboardingController,
     ContactVerificationController,
+    DevicesController,
   ],
   providers: [ContactVerificationService],
 })

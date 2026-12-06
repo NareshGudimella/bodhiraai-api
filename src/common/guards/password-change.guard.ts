@@ -28,6 +28,8 @@ export const PASSWORD_CHANGE_ALLOWED = new Set([
   'GET /me/notifications',
   'GET /me/preferences',
   'POST /me/locale',
+  'POST /me/devices',
+  'DELETE /me/devices',
 ]);
 
 /**

@@ -31,6 +31,7 @@ import {
   type Provider,
 } from '../integrations/integrations';
 import { CmWhatsappClient } from '../integrations/cm-whatsapp.client';
+import { FcmClient, parseServiceAccount } from '../integrations/fcm.client';
 import { Msg91Client } from '../integrations/msg91.client';
 import { MailKeyError } from '../mail/mail-crypto';
 import { StorageService } from '../storage/storage.service';
@@ -58,6 +59,7 @@ export class IntegrationsController {
     private readonly storage: StorageService,
     private readonly sms: Msg91Client,
     private readonly whatsapp: CmWhatsappClient,
+    private readonly fcm: FcmClient,
     private readonly claude: ClaudeClient,
     @Inject(DB) private readonly db: Db,
   ) {}
@@ -114,6 +116,28 @@ export class IntegrationsController {
         'api_key',
         'The API key field is required when WhatsApp is enabled.',
       );
+
+    if (p === 'firebase') {
+      // not in legacy (2026-12-06): the key file must parse; its client_email is kept (not secret) to show "Configured · <email>".
+      const given =
+        typeof data.service_account === 'string' && data.service_account;
+      const enabled = ['1', 1, true].includes(data.enabled as never);
+      if (given) {
+        try {
+          data.client_email = parseServiceAccount(given).client_email;
+        } catch (e) {
+          throw ValidationFailed.field('service_account', (e as Error).message);
+        }
+      } else {
+        data.client_email =
+          (await this.settings.get('firebase')).client_email ?? null;
+        if (enabled && !data.client_email)
+          throw ValidationFailed.field(
+            'service_account',
+            'The service account field is required when Firebase is enabled.',
+          );
+      }
+    }
 
     let changed: string[];
     try {
@@ -221,6 +245,12 @@ export class IntegrationsController {
               'Test message from Bodhira AI: WhatsApp is connected.',
             );
         return `Test WhatsApp ${cfg.test_template ? `template "${cfg.test_template}"` : 'text'} accepted for ${phone}${ref ? ` (reference ${ref})` : ''}.`;
+      }
+      case 'firebase': {
+        const cfg = await this.settings.get('firebase');
+        if (!cfg.service_account)
+          throw new Error('The service account must be saved first.');
+        return this.fcm.test(cfg);
       }
       case 'payments':
         return `Keys accepted: ${(await testGatewayKeys(await this.settings.get('payments'))).join(', ')}.`;

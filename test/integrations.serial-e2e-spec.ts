@@ -1,5 +1,6 @@
 process.env.TZ = 'UTC';
 
+import { generateKeyPairSync } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { Test } from '@nestjs/testing';
@@ -40,6 +41,8 @@ describe('Super admin integrations (e2e)', () => {
   let stub: Server;
   const calls: Call[] = [];
   const cmBodies: string[] = [];
+  const googleCalls: string[] = [];
+  let googleOk = true;
   /** Status per bucket name for the R2 stub (default 200). */
   const bucketStatus: Record<string, number> = {};
   const envBefore: Record<string, string | undefined> = {};
@@ -141,6 +144,17 @@ describe('Super admin integrations (e2e)', () => {
           new Response('{"items":[]}', { status: good ? 200 : 401 }),
         );
       }
+      if (url === 'https://oauth2.googleapis.com/token') {
+        googleCalls.push(String(init?.body as URLSearchParams));
+        return Promise.resolve(
+          new Response(
+            googleOk
+              ? '{"access_token":"ya29.x","expires_in":3600}'
+              : '{"error":"invalid_grant"}',
+            { status: googleOk ? 200 : 400 },
+          ),
+        );
+      }
       if (url.startsWith('https://')) throw new Error(`unexpected ${url}`);
       return realFetch(input, init);
     });
@@ -184,7 +198,7 @@ describe('Super admin integrations (e2e)', () => {
   it('GET lists every provider with defaults and no secret values', async () => {
     const res = await http().get(URL).set(sup).expect(200);
     expect(Object.keys(res.body.data).sort()).toEqual(
-      ['ai', 'payments', 'sms', 'storage', 'whatsapp'].sort(),
+      ['ai', 'firebase', 'payments', 'sms', 'storage', 'whatsapp'].sort(),
     );
     expect(res.body.data.payments).toEqual({
       provider: 'payments',
@@ -461,6 +475,69 @@ describe('Super admin integrations (e2e)', () => {
       (await http().get(`${URL}/payments`).set(sup).expect(200)).body.data
         .secrets.razorpay_key_secret,
     ).toBe(true);
+  });
+
+  it('firebase: key file validated, never returned, tested against Google (mocked)', async () => {
+    const { privateKey } = generateKeyPairSync('rsa', {
+      modulusLength: 2048,
+      privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+      publicKeyEncoding: { type: 'spki', format: 'pem' },
+    });
+    const key = JSON.stringify({
+      type: 'service_account',
+      client_email: 'fb@demo-proj.iam.gserviceaccount.com',
+      private_key: privateKey,
+    });
+    const put = (body: object) =>
+      http().put(`${URL}/firebase`).set(sup).send(body);
+    expect(
+      Object.keys((await put({ enabled: true }).expect(422)).body.errors),
+    ).toEqual(['project_id']);
+    expect(
+      Object.keys(
+        (await put({ enabled: true, project_id: 'Bad_ID' }).expect(422)).body
+          .errors,
+      ),
+    ).toEqual(['project_id']);
+    for (const bad of ['not json', '{"type":"user"}'])
+      expect(
+        Object.keys(
+          (
+            await put({
+              enabled: false,
+              project_id: 'demo-proj',
+              service_account: bad,
+            }).expect(422)
+          ).body.errors,
+        ),
+      ).toEqual(['service_account']);
+    const saved = await put({
+      enabled: true,
+      project_id: 'demo-proj',
+      service_account: key,
+    }).expect(200);
+    expect(saved.body.data.configured).toBe(true);
+    expect(saved.body.data.values.client_email).toBe(
+      'fb@demo-proj.iam.gserviceaccount.com',
+    );
+    expect(saved.body.data.secrets).toEqual({ service_account: true });
+    expect(JSON.stringify(saved.body)).not.toContain('PRIVATE KEY');
+    // A blank key keeps the stored one (and its client_email).
+    const again = await put({ enabled: true, project_id: 'demo-proj' }).expect(
+      200,
+    );
+    expect(again.body.data.values.client_email).toBe(
+      'fb@demo-proj.iam.gserviceaccount.com',
+    );
+    expect(again.body.data.secrets.service_account).toBe(true);
+    const t = await http().post(`${URL}/firebase/test`).set(sup).expect(200);
+    expect(t.body.data.ok).toBe(true);
+    expect(googleCalls).toHaveLength(1);
+    googleOk = false;
+    const bad = await http().post(`${URL}/firebase/test`).set(sup).expect(200);
+    expect(bad.body.data.ok).toBe(false);
+    expect(JSON.stringify(bad.body)).not.toContain('PRIVATE KEY');
+    googleOk = true;
   });
 
   it('DELETE clears one secret and audits it', async () => {

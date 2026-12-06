@@ -3237,3 +3237,47 @@ export const email_reminders = pgTable(
     ),
   ],
 );
+
+// not in legacy (2026-12-06): FCM registration tokens of the mobile apps (push notifications).
+// Deleted with the session that registered them (cascade), so signing out stops pushes.
+export const device_tokens = pgTable(
+  'device_tokens',
+  {
+    id: bigint('id', { mode: 'bigint' })
+      .primaryKey()
+      .generatedByDefaultAsIdentity(),
+    user_id: bigint('user_id', { mode: 'bigint' }).notNull(),
+    token: text('token').notNull(),
+    platform: varchar('platform', { length: 10 }).notNull(),
+    personal_access_token_id: bigint('personal_access_token_id', {
+      mode: 'bigint',
+    }),
+    app_version: varchar('app_version', { length: 20 }),
+    last_seen_at: timestamp('last_seen_at', {
+      mode: 'date',
+      precision: 3,
+    }).notNull(),
+    created_at: timestamp('created_at', {
+      mode: 'date',
+      precision: 3,
+    }).notNull(),
+    updated_at: timestamp('updated_at', {
+      mode: 'date',
+      precision: 3,
+    }).notNull(),
+  },
+  (t) => [
+    foreignKey({
+      name: 'device_tokens_user_id_foreign',
+      columns: [t.user_id],
+      foreignColumns: [users.id],
+    }).onDelete('cascade'),
+    foreignKey({
+      name: 'device_tokens_session_foreign',
+      columns: [t.personal_access_token_id],
+      foreignColumns: [personal_access_tokens.id],
+    }).onDelete('cascade'),
+    uniqueIndex('device_tokens_token_unique').on(t.token),
+    index('device_tokens_user_id_index').on(t.user_id),
+  ],
+);
