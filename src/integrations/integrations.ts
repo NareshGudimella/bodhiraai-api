@@ -65,8 +65,14 @@ export const PROVIDERS = {
     namespace: {
       rules: ['required_if:enabled,1', ...str(64), 'regex:/^[A-Za-z0-9_-]+$/'],
     },
-    /** The WhatsApp Business number messages come from (else CM.com uses the first onboarded one). */
-    sender: { rules: [...str(20), 'regex:/^\\+?[0-9][0-9 -]{7,18}$/'] },
+    /** The WhatsApp Business number messages come from. CM.com requires it (`from`; HTTP 400 "No from field was found" without it). */
+    sender: {
+      rules: [
+        'required_if:enabled,1',
+        ...str(20),
+        'regex:/^\\+?[0-9][0-9 -]{7,18}$/',
+      ],
+    },
     /** An approved template for the panel's test message (no parameters). */
     test_template: { rules: [...str(100), 'regex:/^[a-z0-9_]+$/'] },
     /** not in legacy (2026-12-05): the student invite template; body variables {{1}} name, {{2}} school, {{3}} link. */

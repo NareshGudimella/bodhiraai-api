@@ -121,6 +121,15 @@ describe('CmWhatsappClient', () => {
     );
   });
 
+  it('refuses to send without the sender number (CM.com needs `from`)', async () => {
+    const fetchSpy = jest.spyOn(global, 'fetch');
+    fetchSpy.mockClear();
+    await expect(
+      client().sendText({ ...CFG, sender: null }, '9876543210', 'hi'),
+    ).rejects.toThrow('WhatsApp Business number');
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
   it('counts as configured only when enabled with an API key and namespace', () => {
     expect(isConfigured('whatsapp', CFG)).toBe(true);
     expect(isConfigured('whatsapp', { ...CFG, enabled: false })).toBe(false);

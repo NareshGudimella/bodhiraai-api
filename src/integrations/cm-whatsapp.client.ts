@@ -86,8 +86,13 @@ export class CmWhatsappClient {
     content: Content,
   ): Promise<string | null> {
     const token = cfg.api_key ?? '';
+    // CM.com rejects a message without `from` (HTTP 400 "No from field was found").
+    if (!cfg.sender)
+      throw new Error(
+        'WhatsApp: set the WhatsApp Business number in Integrations → WhatsApp.',
+      );
     const msg = {
-      ...(cfg.sender && { from: cmNumber(cfg.sender) }),
+      from: cmNumber(cfg.sender),
       to: [{ number: cmNumber(phone) }],
       body: { type: 'auto', content: fallback },
       allowedChannels: ['WhatsApp'],

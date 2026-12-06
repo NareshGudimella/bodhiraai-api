@@ -394,9 +394,16 @@ describe('Super admin integrations (e2e)', () => {
     const noKey = await http()
       .put(`${URL}/whatsapp`)
       .set(sup)
-      .send({ enabled: true, namespace: 'ns_e2e' })
+      .send({ enabled: true, namespace: 'ns_e2e', sender: '+91 91334 56737' })
       .expect(422);
     expect(Object.keys(noKey.body.errors)).toEqual(['api_key']);
+    // CM.com needs the sender number (`from`), so enabling without it fails too.
+    const noSender = await http()
+      .put(`${URL}/whatsapp`)
+      .set(sup)
+      .send({ enabled: true, namespace: 'ns_e2e', api_key: 'k' })
+      .expect(422);
+    expect(Object.keys(noSender.body.errors)).toEqual(['sender']);
     const saved = await http()
       .put(`${URL}/whatsapp`)
       .set(sup)
