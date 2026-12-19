@@ -26,6 +26,7 @@ export type JobName =
   | 'password-reset'
   | 'invoice'
   | 'notifications'
+  | 'push'
   | 'video-delete'
   | 'video-transcode';
 
@@ -42,6 +43,7 @@ export const JOB_POLICY: Record<JobName, { attempts: number; delay: number }> =
     'password-reset': { attempts: 5, delay: 10_000 },
     invoice: { attempts: 6, delay: 30_000 },
     notifications: { attempts: 5, delay: 5_000 },
+    push: { attempts: 3, delay: 10_000 },
     'video-delete': { attempts: 8, delay: 60_000 },
     // CPU-heavy (ffmpeg); a few retries for a busy host or a storage hiccup.
     'video-transcode': { attempts: 3, delay: 60_000 },

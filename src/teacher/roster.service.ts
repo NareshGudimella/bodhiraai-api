@@ -10,6 +10,7 @@ import {
 } from '../common/http/laravel';
 import { Role } from '../common/roles';
 import { hashPassword } from '../auth/password';
+import { clearVerification } from '../auth/verification-reset';
 import { TokenService } from '../auth/token.service';
 import { DB, type Db } from '../db/db';
 import { asc, countOf, myDesc } from '../db/helpers';
@@ -143,7 +144,10 @@ export class RosterService {
         dob: input.dob,
         status: 'active',
         username: await this.generateUsername(teacher, input.name, c.grade),
-        ...(input.password && { password: await hashPassword(input.password) }),
+        ...(input.password && {
+          password: await hashPassword(input.password),
+          must_change_password: true, // not in legacy (2026-12-06): set by the teacher, changed at next sign-in
+        }),
         ...(input.avatarUrl && { avatar: input.avatarUrl }),
         created_at: now,
         updated_at: now,
@@ -176,7 +180,11 @@ export class RosterService {
         phone: input.phone,
         gender: input.gender,
         dob: input.dob,
-        ...(input.password && { password: await hashPassword(input.password) }),
+        ...clearVerification(student, input), // not in legacy (2026-12-06)
+        ...(input.password && {
+          password: await hashPassword(input.password),
+          must_change_password: true, // not in legacy (2026-12-06)
+        }),
         ...(input.avatarUrl && { avatar: input.avatarUrl }),
         updated_at: now,
       })
@@ -302,6 +310,7 @@ export class RosterService {
         relation: p.relation,
         phone: p.users_parent_student_parent_idTousers.phone,
         email: p.users_parent_student_parent_idTousers.email,
+        status: p.users_parent_student_parent_idTousers.status, // not in legacy (2026-12-06): invited parents can't be reset
       })),
     };
   }

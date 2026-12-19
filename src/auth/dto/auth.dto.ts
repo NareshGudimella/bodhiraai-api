@@ -20,6 +20,8 @@ export class LoginDto {
   @IsString() @MaxLength(190) identifier!: string;
   @IsString() @MaxLength(CURRENT_PASSWORD_MAX) password!: string;
   @IsOptional() @IsString() @MaxLength(60) device?: string;
+  // not in legacy (2026-12-05): the school's own sign-in page (/login/<slug>) only admits its members.
+  @IsOptional() @IsString() @MaxLength(100) school?: string;
 }
 
 export class RegisterDto {

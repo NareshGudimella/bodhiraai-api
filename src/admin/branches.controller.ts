@@ -31,6 +31,8 @@ import {
   branchResource,
 } from './branches.service';
 
+const superOnly = (m: string) => new ApiException(m, 403, 'super_admin_only');
+
 /**
  * not in legacy: /api/v1/admin/branches, the institution admin's branches
  * (a branch manager has no access). 422 `direct_school` for Bodhira Direct.
@@ -78,14 +80,10 @@ export class BranchesController {
     });
   }
 
+  /** not in legacy (2026-12-05): only the Super Admin creates branches (POST /super/schools/:school/branches). */
   @Post()
-  async create(@CurrentUser() admin: users, @Body() body: unknown) {
-    const school = await this.school(admin);
-    const data = await laravelValidate(this.db, body, BRANCH_RULES);
-    return ok(
-      branchResource(await this.branches.create(school, data)),
-      'Branch created.',
-    );
+  create() {
+    throw superOnly('New branches are added by Bodhira. Contact support.');
   }
 
   /**
@@ -157,10 +155,9 @@ export class BranchesController {
     return ok({ status: b.status }, 'Branch status toggled.');
   }
 
+  /** not in legacy (2026-12-05): deleting is as sensitive as creating, so the Super Admin alone. */
   @Delete(':branch')
-  async remove(@CurrentUser() admin: users, @Param('branch') raw: string) {
-    const school = await this.school(admin);
-    await this.branches.remove(await this.branches.find(school, raw));
-    return ok(null, 'Branch deleted.');
+  remove() {
+    throw superOnly('Branches are removed by Bodhira. Contact support.');
   }
 }

@@ -1,3 +1,4 @@
+import { SESv2Client, type SendEmailCommand } from '@aws-sdk/client-sesv2';
 import { defaultMailConfig, productionMailProblem } from './mail-config';
 import { decryptSecret, encryptSecret, mailKey } from './mail-crypto';
 import { MailService, sanitizeMailError } from './mail.service';
@@ -84,6 +85,91 @@ describe('productionMailProblem', () => {
     expect(
       productionMailProblem(defaultMailConfig(), { NODE_ENV: 'test' }),
     ).toBeNull();
+  });
+});
+
+// not in legacy (2026-12-06): the `ses` mailer.
+describe('ses mailer', () => {
+  const ses = {
+    ...defaultMailConfig(),
+    mailer: 'ses',
+    region: 'ap-south-1',
+    configSet: 'bodhira-set',
+    fromAddress: 'noreply@example.test',
+    fromName: 'Bodhira',
+  };
+  const svc = (cfg = ses) =>
+    new MailService({
+      effective: () => Promise.resolve(cfg),
+    } as unknown as MailSettingsService);
+
+  it('production accepts a complete ses config only with a region', () => {
+    const prod = { NODE_ENV: 'production' };
+    expect(productionMailProblem(ses, prod)).toBeNull();
+    expect(productionMailProblem({ ...ses, region: null }, prod)).toMatch(
+      /no SES region/,
+    );
+  });
+
+  it('sends raw MIME with the attachment through the SES client', async () => {
+    const send = jest
+      .spyOn(SESv2Client.prototype, 'send')
+      .mockImplementation(() => Promise.resolve({ MessageId: 'abc' }) as never);
+    try {
+      await svc().send({
+        to: { address: 'to@example.test', name: 'Tess' },
+        subject: 'Invoice',
+        text: 'hello',
+        attachments: [
+          {
+            filename: 'inv.pdf',
+            content: Buffer.from('%PDF-fake'),
+            contentType: 'application/pdf',
+          },
+        ],
+      });
+      const cmd = send.mock.calls[0][0] as SendEmailCommand;
+      expect(cmd.input.FromEmailAddress).toContain('noreply@example.test');
+      expect(cmd.input.Destination?.ToAddresses).toEqual(['to@example.test']);
+      expect(cmd.input.ConfigurationSetName).toBe('bodhira-set');
+      const raw = Buffer.from(cmd.input.Content!.Raw!.Data!).toString();
+      expect(raw).toContain('filename=inv.pdf');
+      expect(raw).toContain('Subject: Invoice');
+    } finally {
+      send.mockRestore();
+    }
+  });
+
+  it('caches the client and rebuilds it when the config changes', () => {
+    const s = svc();
+    const a = s.sesTransporter(ses);
+    expect(s.sesTransporter(ses)).toBe(a);
+    expect(s.sesTransporter({ ...ses, region: 'eu-west-1' })).not.toBe(a);
+  });
+
+  it('maps SES errors to plain messages without keys', () => {
+    const rejected = Object.assign(
+      new Error('Email address is not verified.'),
+      {
+        name: 'MessageRejected',
+      },
+    );
+    expect(sanitizeMailError(rejected, ses)).toMatch(
+      /^SES rejected the message: verify the From address/,
+    );
+    const creds = Object.assign(new Error('token AKIAXXXXXXXX invalid'), {
+      name: 'UnrecognizedClientException',
+    });
+    expect(sanitizeMailError(creds, ses)).toBe('SES rejected the credentials.');
+    const other = sanitizeMailError(
+      new Error('boom AKIAEXAMPLE1234 / sekret-key-value'),
+      {
+        ...ses,
+        accessKeyId: 'AKIAEXAMPLE1234',
+        secretAccessKey: 'sekret-key-value',
+      },
+    );
+    expect(other).toBe('boom *** / ***');
   });
 });
 

@@ -10,6 +10,7 @@ import { BillingModule } from './billing/billing.module';
 import { ChatModule } from './chat/chat.module';
 import { CmsModule } from './cms/cms.module';
 import { RateLimiterModule } from './common/rate-limiter';
+import { PasswordChangeGuard } from './common/guards/password-change.guard';
 import { RouteBindingGuard } from './common/guards/route-binding.guard';
 import { RolesGuard } from './common/guards/roles.guard';
 import { TokenAuthGuard } from './common/guards/token-auth.guard';
@@ -18,6 +19,8 @@ import { HealthController } from './health/health.controller';
 import { JobsModule } from './jobs/jobs.service';
 import { LiveClassModule } from './live-class/live-class.module';
 import { MailModule } from './mail/mail.module';
+import { NoticeMailModule } from './mail/notice-mail.module';
+import { NotesModule } from './notes/notes.module';
 import { NotificationModule } from './notification/notification.module';
 import { ParentModule } from './parent/parent.module';
 import { DbModule } from './db/db.module';
@@ -28,6 +31,7 @@ import { StudentModule } from './student/student.module';
 import { TeacherModule } from './teacher/teacher.module';
 import { VideoModule } from './video/video.module';
 import { IntegrationsModule } from './integrations/integrations.module';
+import { ReportsModule } from './reports/reports.module';
 
 @Module({
   imports: [
@@ -45,12 +49,14 @@ import { IntegrationsModule } from './integrations/integrations.module';
     JobsModule,
     StorageModule,
     MailModule,
+    NoticeMailModule,
     NotificationModule,
     AuthModule,
     StudentModule,
     AiModule,
     LiveClassModule,
     TeacherModule,
+    NotesModule,
     ParentModule,
     ChatModule,
     AccountModule,
@@ -60,11 +66,14 @@ import { IntegrationsModule } from './integrations/integrations.module';
     BillingModule,
     CmsModule,
     VideoModule,
+    ReportsModule,
   ],
   controllers: [HealthController],
   providers: [
     // Order matters: authenticate → authorize role. Rate limits are per route.
     { provide: APP_GUARD, useClass: TokenAuthGuard },
+    // not in legacy (2026-12-06): a temporary password must be changed first.
+    { provide: APP_GUARD, useClass: PasswordChangeGuard },
     { provide: APP_GUARD, useClass: RolesGuard },
     // Last: slugs and public ids in route params become ids for everything after.
     { provide: APP_GUARD, useClass: RouteBindingGuard },

@@ -11,8 +11,10 @@ import {
   Post,
   Query,
 } from '@nestjs/common';
-import { and, eq, isNull, notInArray, or } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNull, notInArray, or } from 'drizzle-orm';
 import { CurrentUser, Roles } from '../common/decorators/auth.decorators';
+import { Client, type ClientInfo } from '../common/decorators/client.decorator';
+import { AuditService } from '../cms/audit.service';
 import { ok } from '../common/http/api-response';
 import { ApiException } from '../common/http/api.exception';
 import { AdminContentService } from './admin-content.service';
@@ -31,6 +33,8 @@ import { DB, type Db } from '../db/db';
 import { asc } from '../db/helpers';
 import {
   class_student,
+  parent_contact_requests,
+  student_invites,
   branches,
   class_subject,
   classes,
@@ -52,14 +56,22 @@ import {
   guardSameSchoolUser,
 } from './admin.service';
 import { signedFileUrl } from '../storage/file-url';
+import { RateLimit } from '../common/decorators/rate-limit';
+import { StudentInviteService } from '../auth/student-invite.service';
+import { userResource } from '../auth/user.resource';
 
 const ROLES = Object.values(Role).join(',');
+const USER_MODEL = 'App\\Models\\User';
+/** not in legacy (2026-12-05): roles an admin may invite instead of setting a password. */
+const INVITABLE: string[] = [Role.Student, Role.Teacher, Role.Parent];
 
 /** AdminApiController::validateUser (with `->ignore($user->id)` on update). */
 const userRules = (
   ignore?: bigint,
   lockedRole?: string,
   creatable: Role[] = USER_ROLES,
+  // not in legacy (2026-12-05): an invited student has no password yet.
+  invite = false,
 ) => {
   const u = ignore ? `,${ignore}` : '';
   return {
@@ -86,11 +98,10 @@ const userRules = (
     gender: ['nullable', 'string', 'max:10'],
     grade: ['nullable', 'string', 'max:10'],
     dob: ['nullable', 'date', 'before:today', 'after:1900-01-01'],
-    password: [
-      ignore ? 'nullable' : 'required',
-      'string',
-      ...NEW_PASSWORD_RULES,
-    ],
+    password: invite
+      ? ['nullable']
+      : [ignore ? 'nullable' : 'required', 'string', ...NEW_PASSWORD_RULES],
+    invite: ['nullable', 'boolean'], // not in legacy (2026-12-05)
   };
 };
 
@@ -103,8 +114,69 @@ export class AdminController {
   constructor(
     private readonly admin: AdminService,
     private readonly content_: AdminContentService,
+    private readonly invites: StudentInviteService,
     @Inject(DB) private readonly db: Db,
+    private readonly audit: AuditService,
   ) {}
+
+  /** not in legacy (2026-12-06): each invited user's latest invite (when it was sent, when it expires). */
+  private async latestInvites(list: users[]) {
+    const ids = list.filter((u) => u.status === 'invited').map((u) => u.id);
+    const rows = ids.length
+      ? await this.db
+          .select()
+          .from(student_invites)
+          .where(inArray(student_invites.user_id, ids))
+          .orderBy(desc(student_invites.id))
+      : [];
+    const out = new Map<
+      bigint,
+      {
+        sent_email_at: string | null;
+        sent_whatsapp_at: string | null;
+        expires_at: string | null;
+      }
+    >();
+    for (const r of rows)
+      if (!out.has(r.user_id))
+        out.set(r.user_id, {
+          sent_email_at: iso8601(r.sent_email_at),
+          sent_whatsapp_at: iso8601(r.sent_whatsapp_at),
+          expires_at: iso8601(r.expires_at),
+        });
+    return out;
+  }
+
+  /** not in legacy (2026-12-05): parent contacts the student added while onboarding (pending). */
+  private async contactRequests(u: users) {
+    const rows = await this.db.query.parent_contact_requests.findMany({
+      where: and(
+        eq(parent_contact_requests.student_id, u.id),
+        eq(parent_contact_requests.status, 'pending'),
+      ),
+      orderBy: [asc(parent_contact_requests.id)],
+    });
+    // not in legacy (2026-12-06): who linked or dismissed it.
+    const ids = rows.flatMap((r) => (r.handled_by ? [r.handled_by] : []));
+    const by = new Map(
+      (ids.length
+        ? await this.db.query.users.findMany({
+            where: inArray(usersTable.id, ids),
+            columns: { id: true, name: true },
+          })
+        : []
+      ).map((h) => [h.id, h]),
+    );
+    return rows.map((r) => ({
+      id: r.id,
+      name: r.name,
+      phone: r.phone,
+      email: r.email,
+      relation: r.relation,
+      created_at: iso8601(r.created_at),
+      handled_by: (r.handled_by && by.get(r.handled_by)) ?? null,
+    }));
+  }
 
   private async findUser(raw: string) {
     const id = routeId(raw, 'User');
@@ -180,6 +252,7 @@ export class AdminController {
       },
     );
     const details = await userRowDetails(this.db, items);
+    const invites = await this.latestInvites(items);
     return ok(
       items.map((u) => ({
         id: u.id,
@@ -192,6 +265,7 @@ export class AdminController {
         status: u.status,
         branch_id: u.branch_id, // not in legacy
         branch: u.branches ?? null, // not in legacy
+        invite: invites.get(u.id) ?? null, // not in legacy (2026-12-06)
         // not in legacy API: the Blade list shows avatars (signed: security: not in legacy)
         avatar: signedFileUrl(u.avatar),
         // not in legacy (2026-11-29): sign-in, join date and the role's details.
@@ -205,7 +279,24 @@ export class AdminController {
   }
 
   @Post('users')
-  async createUser(@CurrentUser() user: users, @Body() body: unknown) {
+  async createUser(
+    @CurrentUser() user: users,
+    @Client() client: ClientInfo,
+    @Body() body: unknown,
+  ) {
+    // not in legacy (2026-12-05): a student, teacher or parent is invited (no password) unless invite=false or a password is sent.
+    const b = (body ?? {}) as {
+      role?: unknown;
+      invite?: unknown;
+      password?: unknown;
+    };
+    const flag = [true, 'true', 1, '1'].includes(b.invite as never)
+      ? true
+      : [false, 'false', 0, '0'].includes(b.invite as never)
+        ? false
+        : null;
+    const invite =
+      INVITABLE.includes(b.role as string) && (flag ?? !b.password);
     const data = await laravelValidate(
       this.db,
       body,
@@ -214,14 +305,102 @@ export class AdminController {
         undefined,
         undefined,
         user.role === (Role.Admin as string) ? EDITABLE_ROLES : USER_ROLES,
+        invite,
       ),
     );
     await this.admin.enforceSeatCap(user, data.role as string);
-    const created = await this.admin.createUser(user, data);
+    const created = await this.admin.createUser(user, { ...data, invite });
+    const sent = invite ? await this.invites.issue(user, created) : null;
+    // not in legacy (2026-12-06): invites are audited.
+    if (sent)
+      await this.audit.log(
+        user,
+        client,
+        'user.invite_sent',
+        { type: USER_MODEL, id: created.id },
+        { sent: sent.sent },
+      );
     return ok(
-      { id: created.id, public_id: created.public_id },
+      {
+        ...userResource(created),
+        username: created.username,
+        invite: sent,
+      },
       'User created.',
     );
+  }
+
+  /** not in legacy (2026-12-05): a new invite link for a student, teacher or parent who hasn't accepted yet (the old link stops working). */
+  @Post('users/:user/invite')
+  @HttpCode(200)
+  @RateLimit(30, 'user', 60 * 60_000)
+  async resendInvite(
+    @CurrentUser() user: users,
+    @Client() client: ClientInfo,
+    @Param('user') raw: string,
+    @Body() body: unknown,
+  ) {
+    const u = await this.findUser(raw);
+    await guardSameSchoolUser(this.db, user, u);
+    if (!INVITABLE.includes(u.role) || u.status !== 'invited')
+      throw new ApiException(
+        'This user is not waiting for an invite.',
+        422,
+        'not_invited',
+      );
+    // `notify: false`: just a fresh link to copy and share (no email or WhatsApp).
+    const notify = (body as { notify?: unknown } | null)?.notify !== false;
+    const out = await this.invites.issue(user, u, notify);
+    // not in legacy (2026-12-06)
+    await this.audit.log(
+      user,
+      client,
+      'user.invite_resent',
+      { type: USER_MODEL, id: u.id },
+      { notify, sent: out.sent },
+    );
+    return ok(out, notify ? 'Invite sent.' : 'New invite link created.');
+  }
+
+  /** not in legacy (2026-12-05): the school handled a parent contact a student added while onboarding. */
+  @Post('parent-contacts/:id/status')
+  @HttpCode(200)
+  async parentContactStatus(
+    @CurrentUser() user: users,
+    @Client() client: ClientInfo,
+    @Param('id') raw: string,
+    @Body() body: unknown,
+  ) {
+    const id = routeId(raw, 'ParentContactRequest');
+    const req = await this.db.query.parent_contact_requests.findFirst({
+      where: eq(parent_contact_requests.id, id),
+    });
+    if (!req) throw modelNotFound('ParentContactRequest', id);
+    await guardSameSchoolUser(
+      this.db,
+      user,
+      await this.findUser(String(req.student_id)),
+    );
+    const data = await laravelValidate(this.db, body, {
+      status: ['required', 'in:linked,dismissed'],
+    });
+    await this.db
+      .update(parent_contact_requests)
+      .set({
+        status: data.status as string,
+        handled_by: user.id,
+        updated_at: new Date(),
+      })
+      .where(eq(parent_contact_requests.id, id));
+    // not in legacy (2026-12-06)
+    await this.audit.log(
+      user,
+      client,
+      'parent_contact.status_changed',
+      { type: 'App\\Models\\ParentContactRequest', id: req.id },
+      { status: data.status, previous_status: req.status },
+    );
+    return ok({ id: req.id, status: data.status }, 'Parent contact updated.');
   }
 
   /** New (not in the legacy API): seat usage panel of the legacy web create-user page. */
@@ -263,12 +442,18 @@ export class AdminController {
       status: u.status,
       branch_id: u.branch_id, // not in legacy
       branch, // not in legacy
+      invite: (await this.latestInvites([u])).get(u.id) ?? null, // not in legacy (2026-12-06)
+      // not in legacy (2026-12-05): parent contacts the student added while onboarding.
+      ...(u.role === (Role.Student as string) && {
+        parent_contact_requests: await this.contactRequests(u),
+      }),
     });
   }
 
   @Patch('users/:user')
   async updateUser(
     @CurrentUser() user: users,
+    @Client() client: ClientInfo,
     @Param('user') raw: string,
     @Body() body: unknown,
   ) {
@@ -279,6 +464,15 @@ export class AdminController {
       userRules(target.id, lockedRoleOf(target)),
     );
     const u = await this.admin.updateUser(user, target, data);
+    // not in legacy (2026-12-06): a password set for someone else is audited (never the password).
+    if (typeof data.password === 'string' && data.password && u.id !== user.id)
+      await this.audit.log(
+        user,
+        client,
+        'user.password_set',
+        { type: USER_MODEL, id: u.id },
+        { via: 'admin.users.update' },
+      );
     return ok({ id: u.id, public_id: u.public_id }, 'User updated.');
   }
 

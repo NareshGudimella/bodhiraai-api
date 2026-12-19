@@ -87,8 +87,10 @@ const MODELS = {
       issued_at: 'datetime',
       paid_at: 'datetime',
       email_sent_at: 'datetime',
+      whatsapp_sent_at: 'datetime', // not in legacy (2026-12-05)
       meta: 'array',
     },
+    hidden: ['delivered_to', 'delivery_error'], // not in legacy (2026-12-05): staff-only delivery details
   },
   subscriptions: {
     casts: {

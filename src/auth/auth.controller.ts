@@ -7,6 +7,7 @@ import {
   Param,
   Post,
   Query,
+  UseFilters,
 } from '@nestjs/common';
 import { iso8601, modelNotFound, routeId } from '../common/http/laravel';
 import type { users } from '../db/types';
@@ -20,7 +21,8 @@ import { ApiException } from '../common/http/api.exception';
 import { LIMITS, RateLimit } from '../common/decorators/rate-limit';
 import { Client, type ClientInfo } from '../common/decorators/client.decorator';
 import { RateLimiter } from '../common/rate-limiter';
-import { AuthService, phoneKey } from './auth.service';
+import { AuthService, detectField, phoneKey } from './auth.service';
+import { normalizePhone } from '../common/http/rules';
 import { PasswordResetService } from './password-reset.service';
 import {
   LoginDto,
@@ -29,7 +31,19 @@ import {
   VerifyOtpDto,
 } from './dto/auth.dto';
 import { TokenService } from './token.service';
+import { StudentInviteService } from './student-invite.service';
 import { WebHandoffService } from './web-handoff.service';
+import { LoginAudit, LoginRateLimitAudit } from './login-audit.service';
+
+/**
+ * The per-account login counter's key: a phone counts as the number the lookup uses
+ * (`+91 98765-43210` and `9876543210` are one account), anything else trimmed and
+ * case-folded. security: not in legacy (2026-12-05: formats used to count separately).
+ */
+export const loginKey = (identifier: string) =>
+  detectField(identifier) === 'phone'
+    ? phoneKey(normalizePhone(identifier))
+    : identifier.trim().toLowerCase();
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -37,6 +51,7 @@ const DAY = 24 * HOUR;
 
 /** /api/v1/auth/* — same contract as api.md §3. */
 @Controller('auth')
+@UseFilters(LoginRateLimitAudit)
 export class AuthController {
   constructor(
     private readonly auth: AuthService,
@@ -44,6 +59,8 @@ export class AuthController {
     private readonly resets: PasswordResetService,
     private readonly handoff: WebHandoffService,
     private readonly limiter: RateLimiter,
+    private readonly invites: StudentInviteService,
+    private readonly loginAudit: LoginAudit,
   ) {}
 
   /**
@@ -67,8 +84,35 @@ export class AuthController {
   @RateLimit(LIMITS.auth)
   @Post('password/reset')
   @HttpCode(200)
-  async resetPassword(@Body() body: unknown) {
-    return ok(null, await this.resets.reset(body));
+  async resetPassword(@Body() body: unknown, @Client() client: ClientInfo) {
+    return ok(null, await this.resets.reset(body, client));
+  }
+
+  /** not in legacy (2026-12-05): who an invite link is for, without using it. */
+  @Public()
+  @RateLimit(LIMITS.auth)
+  @Post('invite/peek')
+  @HttpCode(200)
+  async peekInvite(@Body() body: unknown) {
+    return ok(await this.invites.peek(body));
+  }
+
+  /** not in legacy (2026-12-05): sets the invited student's password; answers like login. */
+  @Public()
+  @RateLimit(LIMITS.auth)
+  @Post('invite/accept')
+  @HttpCode(200)
+  async acceptInvite(@Body() body: unknown, @Client() client: ClientInfo) {
+    const device = (body as { device?: unknown } | null)?.device;
+    return ok(
+      await this.loginAudit.attempt(
+        'invite',
+        client,
+        { device: typeof device === 'string' ? device : null },
+        () => this.invites.accept(body),
+      ),
+      'Logged in.',
+    );
   }
 
   @Public()
@@ -102,17 +146,25 @@ export class AuthController {
   @RateLimit(LIMITS.auth)
   @Post('login')
   @HttpCode(200)
-  async login(@Body() dto: LoginDto) {
+  async login(@Body() dto: LoginDto, @Client() client: ClientInfo) {
     // security: not in legacy: per account as well as per IP (the route limit above), so
     // password guesses spread over many addresses still stop. Counted before the lookup for
     // any identifier, so the 429 doesn't tell whether the account exists.
     await this.limiter.hit(
       'login-id',
-      dto.identifier.trim().toLowerCase(),
+      loginKey(dto.identifier),
       10,
       15 * MINUTE,
     );
-    return ok(await this.auth.login(dto), 'Logged in.');
+    return ok(
+      await this.loginAudit.attempt(
+        dto.school ? 'school_page' : 'password',
+        client,
+        { identifier: dto.identifier, device: dto.device },
+        () => this.auth.login(dto),
+      ),
+      'Logged in.',
+    );
   }
 
   // The OTP routes check that OTP is available (otpDelivery) before they count against the
@@ -136,7 +188,7 @@ export class AuthController {
   @RateLimit(LIMITS.auth)
   @Post('otp/verify')
   @HttpCode(200)
-  async verifyOtp(@Body() dto: VerifyOtpDto) {
+  async verifyOtp(@Body() dto: VerifyOtpDto, @Client() client: ClientInfo) {
     await this.auth.assertOtpEnabled();
     // security: not in legacy: per phone as well as per IP (the route limit above),
     // so guesses spread over many addresses still stop.
@@ -150,7 +202,15 @@ export class AuthController {
     // is counted before the code is checked (so parallel guesses each count, and unknown
     // phones answer the same 429); a correct code uses a slot too, at most 5 a day (sends).
     await this.limiter.hit('otp-wrong', phoneKey(dto.phone), 10, DAY);
-    return ok(await this.auth.verifyOtp(dto), 'Phone verified.');
+    return ok(
+      await this.loginAudit.attempt(
+        'otp',
+        client,
+        { identifier: dto.phone, device: dto.device },
+        () => this.auth.verifyOtp(dto),
+      ),
+      'Phone verified.',
+    );
   }
 
   /**
@@ -193,8 +253,13 @@ export class AuthController {
   @RateLimit(LIMITS.auth)
   @Post('web-handoff/redeem')
   @HttpCode(200)
-  async redeemWebHandoff(@Body() body: unknown) {
-    return ok(await this.handoff.redeem(body), 'Logged in.');
+  async redeemWebHandoff(@Body() body: unknown, @Client() client: ClientInfo) {
+    return ok(
+      await this.loginAudit.attempt('handoff', client, {}, () =>
+        this.handoff.redeem(body),
+      ),
+      'Logged in.',
+    );
   }
 
   /**
@@ -229,8 +294,13 @@ export class AuthController {
 
   @Post('logout')
   @HttpCode(200)
-  async logout(@CurrentTokenId() tokenId: bigint) {
+  async logout(
+    @CurrentUser() user: users,
+    @CurrentTokenId() tokenId: bigint,
+    @Client() client: ClientInfo,
+  ) {
     await this.tokens.revoke(tokenId);
+    await this.loginAudit.signedOut('logout', user.id, client, tokenId);
     return ok(null, 'Logged out.');
   }
 
@@ -259,10 +329,12 @@ export class AuthController {
   async revokeSession(
     @CurrentUser() user: users,
     @Param('session') raw: string,
+    @Client() client: ClientInfo,
   ) {
     const id = routeId(raw, 'Session');
     if (!(await this.tokens.revokeOwn(user.id, id)))
       throw modelNotFound('Session', id);
+    await this.loginAudit.signedOut('session_revoked', user.id, client, id);
     return ok(null, 'Session signed out.');
   }
 
@@ -272,15 +344,18 @@ export class AuthController {
   async logoutOthers(
     @CurrentUser() user: users,
     @CurrentTokenId() tokenId: bigint,
+    @Client() client: ClientInfo,
   ) {
     await this.tokens.revokeAllForUser(user.id, tokenId);
+    await this.loginAudit.signedOut('logout_others', user.id, client, tokenId);
     return ok(null, 'Signed out of every other session.');
   }
 
   @Post('logout-all')
   @HttpCode(200)
-  async logoutAll(@CurrentUser() user: users) {
+  async logoutAll(@CurrentUser() user: users, @Client() client: ClientInfo) {
     await this.tokens.revokeAll(user.id);
+    await this.loginAudit.signedOut('logout_all', user.id, client);
     return ok(null, 'All sessions cleared.');
   }
 }

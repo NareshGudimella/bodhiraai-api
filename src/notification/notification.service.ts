@@ -4,6 +4,7 @@ import { phpJsonEncode } from '../common/http/laravel';
 import { DB, type Db } from '../db/db';
 import { notifications } from '../db/schema';
 import { JobsService } from '../jobs/jobs.service';
+import { PushService } from './push.service';
 
 const USER_MORPH = 'App\\Models\\User';
 
@@ -24,6 +25,7 @@ export class NotificationService {
   constructor(
     @Inject(DB) private readonly db: Db,
     private readonly jobs: JobsService,
+    private readonly push: PushService,
   ) {
     jobs.handle('notifications', (d: NotificationsJob) => this.write(d));
   }
@@ -54,7 +56,7 @@ export class NotificationService {
 
   private async write(job: NotificationsJob) {
     const at = new Date(job.at);
-    await this.db
+    const inserted = await this.db
       .insert(notifications)
       .values(
         job.rows.map((r) => ({
@@ -68,6 +70,9 @@ export class NotificationService {
           updated_at: at,
         })),
       )
-      .onConflictDoNothing({ target: notifications.id });
+      .onConflictDoNothing({ target: notifications.id })
+      .returning({ id: notifications.id });
+    // not in legacy (2026-12-06): the push hook. Only rows this run inserted (a retry pushes nothing twice); never fails the write.
+    await this.push.queue(inserted.map((r) => r.id));
   }
 }

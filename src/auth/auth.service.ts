@@ -4,12 +4,14 @@ import {
   normalizePhone,
 } from '../common/http/rules';
 import { Inject, Injectable, Logger } from '@nestjs/common';
+import { referralCode } from '../common/referral';
 import { seatsUsed } from '../common/seats';
 import { randomInt } from 'node:crypto';
-import { and, asc, eq, sql } from 'drizzle-orm';
+import { and, asc, eq, isNull, sql } from 'drizzle-orm';
 import { isDevelopment, otpDelivery } from '../config/env';
-import { Msg91Client } from '../integrations/msg91.client';
-import type { SmsConfig } from '../integrations/integrations';
+import { CmWhatsappClient } from '../integrations/cm-whatsapp.client';
+import type { WhatsappConfig } from '../integrations/integrations';
+import { templateParams } from '../integrations/whatsapp-templates';
 import { ApiException, ValidationFailed } from '../common/http/api.exception';
 import { laravelValidate } from '../common/http/laravel-validator';
 import { toModel } from '../common/http/eloquent';
@@ -24,6 +26,7 @@ import { DB, type Db } from '../db/db';
 import { directSchoolId } from '../common/direct-school';
 import {
   otp_attempts,
+  parent_student,
   schools,
   boards as boardsTable,
   syllabi,
@@ -36,6 +39,7 @@ import {
   SendOtpDto,
   VerifyOtpDto,
 } from './dto/auth.dto';
+import { NoticeMail } from '../mail/notice-mail.service';
 import { hashPassword, verifyPassword } from './password';
 import { TokenService } from './token.service';
 import { userResource } from './user.resource';
@@ -71,11 +75,18 @@ const INACTIVE_MESSAGES: Record<string, string> = {
 
 /** The 403 for a user whose status isn't `active` (password login, OTP, handoff). */
 export const accountInactive = (status: string) =>
-  new ApiException(
-    INACTIVE_MESSAGES[status] ?? DEFAULT_INACTIVE,
-    403,
-    'account_inactive',
-  );
+  status === 'invited'
+    ? // not in legacy (2026-12-05): an admin-added student who hasn't opened the invite yet.
+      new ApiException(
+        "Your account isn't set up yet. Open the invite link we sent you, or ask your school to send a new one.",
+        403,
+        'account_invited',
+      )
+    : new ApiException(
+        INACTIVE_MESSAGES[status] ?? DEFAULT_INACTIVE,
+        403,
+        'account_inactive',
+      );
 
 /** A real bcrypt hash to compare against when the account doesn't exist (constant-ish login time). */
 let dummyHash: Promise<string> | null = null;
@@ -87,7 +98,8 @@ export class AuthService {
   constructor(
     @Inject(DB) private readonly db: Db,
     private readonly tokens: TokenService,
-    private readonly sms: Msg91Client,
+    private readonly whatsapp: CmWhatsappClient,
+    private readonly notices: NoticeMail,
     private readonly signupMode: SignupModeService,
   ) {}
 
@@ -100,6 +112,21 @@ export class AuthService {
       with: { schools: true, branches: true },
     });
     if (!row) throw new Error(`No users record for id ${id}`);
+    // not in legacy (2026-12-05): a parent with no school of their own takes the school their children
+    // share, so the institute's branding reaches them (only when all linked children are in one school).
+    if (row.role === 'parent' && !row.school_id) {
+      const kids = await this.db
+        .selectDistinct({ school: usersTable.school_id })
+        .from(parent_student)
+        .innerJoin(usersTable, eq(usersTable.id, parent_student.student_id))
+        .where(eq(parent_student.parent_id, id));
+      const only = kids.length === 1 ? kids[0].school : null;
+      if (only)
+        row.schools =
+          (await this.db.query.schools.findFirst({
+            where: and(eq(schools.id, only), isNull(schools.deleted_at)),
+          })) ?? null;
+    }
     return row;
   }
 
@@ -210,6 +237,7 @@ export class AuthService {
           'Account created. It is awaiting approval from your school; you can sign in once it is approved.',
       };
     }
+    void this.notices.welcome(user); // not in legacy (2026-12-06)
     return { result: await this.session(user), message: 'Account created.' };
   }
 
@@ -282,6 +310,10 @@ export class AuthService {
       cycle: ['nullable', 'in:monthly,yearly'],
       accept: ['accepted'],
     });
+    // not in legacy (2026-12-05): the app/site link code; an invalid one is ignored.
+    const referral = referralCode(
+      (body as Record<string, unknown>)?.referral_code,
+    );
 
     const syllabus = await this.db.query.syllabi.findFirst({
       where: eq(syllabi.id, BigInt(String(data.syllabus_id as string))),
@@ -303,6 +335,7 @@ export class AuthService {
         syllabus_id: syllabus.id,
         grade: syllabus.grade,
         status: 'active',
+        referral_code: referral,
         created_at: now,
         updated_at: now,
       })
@@ -314,6 +347,7 @@ export class AuthService {
     // student picks one on the paywall.
     if ((!plan || paid) && (await this.signupMode.mode()) === 'direct') {
       const sub = await startUnpaid(this.db, user.id, plan, cycle, now);
+      void this.notices.welcome(user);
       return {
         result: {
           ...(await this.session(user, 'web')),
@@ -339,6 +373,7 @@ export class AuthService {
       now,
     );
 
+    void this.notices.welcome(user); // not in legacy (2026-12-06)
     return {
       result: {
         ...(await this.session(user, 'web')),
@@ -371,7 +406,21 @@ export class AuthService {
       dto.password,
       user ? user.password : await dummyPasswordHash(),
     );
-    if (!user || !valid) {
+    // not in legacy (2026-12-05): on a school's sign-in page, other schools' accounts fail like a wrong password.
+    const outsider =
+      !!dto.school &&
+      !(
+        user?.school_id &&
+        (await this.db.query.schools.findFirst({
+          where: and(
+            eq(schools.slug, dto.school),
+            eq(schools.id, user.school_id),
+            isNull(schools.deleted_at),
+          ),
+          columns: { id: true },
+        }))
+      );
+    if (!user || !valid || outsider) {
       throw ValidationFailed.field(
         'identifier',
         'These credentials do not match our records.',
@@ -393,20 +442,27 @@ export class AuthService {
   }
 
   /**
-   * security: not in legacy: 503 while the OTP feature is off (production
-   * without MSG91 configured and enabled, see otpDelivery()). Returns the SMS
-   * settings when codes go out by SMS, else null (the development flow).
+   * security: not in legacy: 503 while the OTP feature is off (production without WhatsApp
+   * configured with a verification template, see otpDelivery()). Returns the WhatsApp settings
+   * when codes go out on WhatsApp, else null (the development flow).
+   * not in legacy (2026-12-06): phone OTP codes always go out on WhatsApp (the owner's rule;
+   * it was SMS through MSG91), with the same verification template as the sign-up codes.
    */
-  async assertOtpEnabled(): Promise<SmsConfig | null> {
-    const sms = await this.sms.active();
-    if (!otpDelivery(!!sms)) {
+  async assertOtpEnabled(): Promise<
+    (WhatsappConfig & { verify_template: string }) | null
+  > {
+    const wa = await this.whatsapp.active();
+    const cfg = wa?.verify_template
+      ? (wa as WhatsappConfig & { verify_template: string })
+      : null;
+    if (!otpDelivery(!!cfg)) {
       throw new ApiException(
         'Phone OTP sign-in is not available. Sign in with your email or username and password.',
         503,
         'otp_unavailable',
       );
     }
-    return sms;
+    return cfg;
   }
 
   /**
@@ -417,7 +473,7 @@ export class AuthService {
    * inactive ones never get a code.
    */
   async sendOtp(dto: SendOtpDto) {
-    const sms = await this.assertOtpEnabled();
+    const wa = await this.assertOtpEnabled();
     const otp = String(randomInt(100000, 1000000));
     // Hashed for every request, so timing doesn't tell known phones from unknown.
     const otpHash = await hashPassword(otp);
@@ -446,14 +502,21 @@ export class AuthService {
       .set({ otp: otpHash, otp_expires_at: expires, updated_at: now })
       .where(eq(usersTable.id, existing.id));
     payload.phone = existing.phone;
-    if (sms) {
-      // not in legacy: the code goes out by SMS (MSG91), not awaited: neither
-      // the timing nor a failure (logged) tells known phones from unknown.
-      void this.sms
-        .sendOtp(sms, existing.phone ?? dto.phone, otp)
+    if (wa) {
+      // not in legacy: the code goes out on WhatsApp, not awaited: neither the timing
+      // nor a failure (logged) tells known phones from unknown.
+      void this.whatsapp
+        .sendTemplate(
+          wa,
+          existing.phone ?? dto.phone,
+          wa.verify_template,
+          templateParams('verify_template', [otp]),
+          undefined,
+          [otp], // Meta: an authentication template's copy-code button carries the code too
+        )
         .catch((e: unknown) =>
           this.logger.error(
-            `OTP SMS failed for user ${existing.id}: ${e instanceof Error ? e.message : String(e)}`,
+            `OTP WhatsApp failed for user ${existing.id}: ${e instanceof Error ? e.message : String(e)}`,
           ),
         );
     } else if (isDevelopment()) payload.otp = otp;

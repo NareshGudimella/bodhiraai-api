@@ -29,6 +29,7 @@ import {
   quizzes,
   schools,
   services,
+  study_notes,
   social_links,
   subjects,
   subscriptions,
@@ -61,6 +62,7 @@ const BY_PARAM: Record<string, Target> = {
   subscription: [subscriptions, subscriptions.public_id],
   conversation: [conversations, conversations.public_id],
   session: [ai_chat_sessions, ai_chat_sessions.public_id],
+  note: [study_notes, study_notes.public_id], // not in legacy (2026-12-05)
 };
 
 /** `:id` of the CMS collections (`/cms/<collection>/:id`). */

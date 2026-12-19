@@ -170,7 +170,14 @@ export async function dashboardInsights(
         s: mySum(payments.amount_paise),
       })
       .from(payments)
-      .where(and(eq(payments.status, 'paid'), gte(payments.created_at, from6m)))
+      // not in legacy (2026-12-05): school payments only; students' payments are counted from their invoices.
+      .where(
+        and(
+          eq(payments.status, 'paid'),
+          eq(payments.kind, 'school'),
+          gte(payments.created_at, from6m),
+        ),
+      )
       .groupBy(monthExpr(payments.created_at)),
     db
       .select({
@@ -179,7 +186,14 @@ export async function dashboardInsights(
         n: count(),
       })
       .from(invoices)
-      .where(and(eq(invoices.status, 'paid'), gte(invoices.paid_at, from6m)))
+      // not in legacy (2026-12-05): students' invoices only; institutions' are counted from their payments.
+      .where(
+        and(
+          eq(invoices.status, 'paid'),
+          isNotNull(invoices.user_id),
+          gte(invoices.paid_at, from6m),
+        ),
+      )
       .groupBy(monthExpr(invoices.paid_at)),
     db
       .select({ status: subscriptions.status, n: count() })

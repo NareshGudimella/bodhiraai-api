@@ -7,18 +7,7 @@ import {
   Post,
   Query,
 } from '@nestjs/common';
-import {
-  and,
-  count,
-  desc,
-  eq,
-  gte,
-  inArray,
-  isNotNull,
-  lt,
-  or,
-  sql,
-} from 'drizzle-orm';
+import { and, count, desc, eq, gte, inArray, lt, or, sql } from 'drizzle-orm';
 import { CurrentUser, Roles } from '../common/decorators/auth.decorators';
 import { individualSchool } from '../common/direct-school';
 import { ok } from '../common/http/api-response';
@@ -29,8 +18,14 @@ import { ID_MAX, NEW_PASSWORD_RULES, PHONE_FORMAT } from '../common/http/rules';
 import { RoleGroups } from '../common/roles';
 import { DB, type Db } from '../db/db';
 import { asc, containsCi, myDesc, mySum } from '../db/helpers';
-import { invoices, subscriptions, users as usersTable } from '../db/schema';
+import {
+  invoices,
+  schools,
+  subscriptions,
+  users as usersTable,
+} from '../db/schema';
 import type { users } from '../db/types';
+import { deliveryState } from '../billing/invoice.service';
 import { AdminService } from './admin.service';
 import { userInsights } from './user-insights';
 
@@ -435,8 +430,8 @@ export class DirectStudentsController {
     const perPage = data.per_page ? Number(data.per_page) : 25;
     const page = pageFrom(query.page);
     const q = data.q as string | null | undefined;
+    // not in legacy (2026-12-05): institution invoices (no student) are listed too.
     const search = and(
-      isNotNull(invoices.user_id),
       q
         ? or(
             containsCi(invoices.number, q),
@@ -450,9 +445,14 @@ export class DirectStudentsController {
       data.status ? eq(invoices.status, data.status as string) : undefined,
     );
     const rows = await this.db
-      .select({ i: invoices, u: usersTable })
+      .select({
+        i: invoices,
+        u: usersTable,
+        school: { id: schools.id, name: schools.name },
+      })
       .from(invoices)
-      .innerJoin(usersTable, eq(usersTable.id, invoices.user_id))
+      .leftJoin(usersTable, eq(usersTable.id, invoices.user_id))
+      .leftJoin(schools, eq(schools.id, invoices.school_id))
       .where(where)
       .orderBy(desc(invoices.issued_at), asc(invoices.id))
       .limit(perPage)
@@ -460,7 +460,7 @@ export class DirectStudentsController {
     const [{ total }] = await this.db
       .select({ total: count() })
       .from(invoices)
-      .innerJoin(usersTable, eq(usersTable.id, invoices.user_id))
+      .leftJoin(usersTable, eq(usersTable.id, invoices.user_id))
       .where(where);
     // Not in legacy (2026-11-29): `meta.summary`, count and ₹ per status for the same search.
     const byStatus = await this.db
@@ -470,11 +470,11 @@ export class DirectStudentsController {
         total_paise: mySum(invoices.total_paise),
       })
       .from(invoices)
-      .innerJoin(usersTable, eq(usersTable.id, invoices.user_id))
+      .leftJoin(usersTable, eq(usersTable.id, invoices.user_id))
       .where(search)
       .groupBy(invoices.status);
     return ok(
-      rows.map(({ i, u }) => ({
+      rows.map(({ i, u, school }) => ({
         id: i.id,
         public_id: i.public_id,
         number: i.number,
@@ -488,12 +488,17 @@ export class DirectStudentsController {
         status: i.status,
         issued_at: iso8601(i.issued_at),
         paid_at: iso8601(i.paid_at),
-        student: {
-          id: u.id,
-          public_id: u.public_id,
-          name: u.name,
-          email: u.email,
-        },
+        student: u
+          ? {
+              id: u.id,
+              public_id: u.public_id,
+              name: u.name,
+              email: u.email,
+            }
+          : null,
+        school: school ? { id: school.id, name: school.name } : null,
+        manual: !!i.meta && i.meta.includes('"manual"'),
+        delivery: deliveryState(i, true),
       })),
       null,
       {

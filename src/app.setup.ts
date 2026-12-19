@@ -12,7 +12,9 @@ import { clientIp } from './common/http/client-ip';
 export function configureApp(app: NestExpressApplication) {
   // The web app's server calls the API on behalf of visitors and forwards
   // their address in X-Forwarded-For; only these proxies are believed.
-  app.set('trust proxy', process.env.TRUST_PROXY ?? 'loopback');
+  // 2026-12-06: browsers call the API host directly (client-ip.ts), through the load balancer, which
+  // has a private VPC address: trust it too, so `req.ip` is the visitor, not the load balancer.
+  app.set('trust proxy', trustProxy(process.env.TRUST_PROXY));
   // Behind Cloudflare: X-Client-IP with the shared secret (client-ip.ts).
   app.use(clientIp());
 
@@ -52,4 +54,15 @@ export function configureApp(app: NestExpressApplication) {
     new ApiExceptionFilter(process.env.NODE_ENV !== 'production'),
   );
   return app;
+}
+
+/** TRUST_PROXY (default `loopback`) plus the private ranges (`uniquelocal`); a hop count or `true` is kept as is. */
+export function trustProxy(value = 'loopback'): string | number | boolean {
+  if (value === 'true') return true;
+  if (/^\d+$/.test(value)) return Number(value);
+  const list = value
+    .split(',')
+    .map((v) => v.trim())
+    .filter(Boolean);
+  return [...new Set([...list, 'uniquelocal'])].join(', ');
 }

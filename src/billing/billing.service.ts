@@ -1,7 +1,11 @@
 import { Inject, Injectable } from '@nestjs/common';
-import { and, desc, eq } from 'drizzle-orm';
+import { and, asc, desc, eq } from 'drizzle-orm';
+import { phpJsonDecode } from '../common/http/laravel';
 import { DB, type Db } from '../db/db';
-import { subscriptions as subscriptionsTable } from '../db/schema';
+import {
+  site_settings,
+  subscriptions as subscriptionsTable,
+} from '../db/schema';
 import type { subscriptions, users } from '../db/types';
 import { PLAN_PRICING } from './billing.constants';
 import { IntegrationSettingsService } from '../integrations/integration-settings.service';
@@ -11,7 +15,7 @@ import {
   StripeGateway,
   type BillingGateway,
 } from './gateways';
-import { USER_MORPH } from './billing.constants';
+import { GST_DEFAULT_BPS, type GstKind, USER_MORPH } from './billing.constants';
 
 /** Port of App\Services\Billing\BillingManager, plus the subscription lookups the billing controllers share. */
 @Injectable()
@@ -61,6 +65,29 @@ export class BillingService {
   }
 
   /** School plan price in paise (PLAN_PRICING is rupees per month). */
+  /**
+   * not in legacy (2026-12-05): the GST rate in basis points, from Web Studio →
+   * Billing (`billing.gst_<kind>_pct`); the default while unset or unreadable.
+   */
+  async gstBps(kind: GstKind) {
+    const row = await this.db.query.site_settings.findFirst({
+      where: and(
+        eq(site_settings.group, 'billing'),
+        eq(site_settings.key, `gst_${kind}_pct`),
+      ),
+      orderBy: [asc(site_settings.id)],
+    });
+    const raw =
+      row?.value == null
+        ? null
+        : (phpJsonDecode(row.value) as { _?: unknown } | null)?._;
+    const pct =
+      raw === null || raw === undefined || raw === '' ? NaN : Number(raw);
+    return Number.isInteger(pct) && pct >= 0 && pct <= 40
+      ? pct * 100
+      : GST_DEFAULT_BPS[kind];
+  }
+
   priceForPlan(plan: string) {
     return (PLAN_PRICING[plan] ?? 0) * 100;
   }

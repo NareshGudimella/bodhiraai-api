@@ -1,0 +1,1 @@
+CREATE UNIQUE INDEX "invoices_payment_id_unique" ON "invoices" USING btree ("payment_id");

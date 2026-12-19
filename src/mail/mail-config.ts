@@ -9,6 +9,11 @@ export interface MailConfig {
   encryption: 'tls' | 'ssl' | 'none';
   username: string | null;
   password: string | null;
+  /** not in legacy (2026-12-06): the `ses` mailer. No keys = the AWS default credential chain. */
+  region: string | null;
+  accessKeyId: string | null;
+  secretAccessKey: string | null;
+  configSet: string | null;
   fromAddress: string;
   fromName: string;
 }
@@ -27,6 +32,10 @@ export function defaultMailConfig(): MailConfig {
     encryption: 'none',
     username: null,
     password: null,
+    region: null,
+    accessKeyId: null,
+    secretAccessKey: null,
+    configSet: null,
     fromAddress: 'hello@example.com',
     fromName: 'Bodhira',
   };
@@ -34,7 +43,7 @@ export function defaultMailConfig(): MailConfig {
 
 /**
  * security: not in legacy. In production only a complete `smtp` configuration is
- * usable: the `log` mailer would write password-reset links (account takeover
+ * usable (not in legacy, 2026-12-06: or a complete `ses` one): the `log` mailer would write password-reset links (account takeover
  * material) to the log and `array` keeps them in memory. Returns the reason
  * when the configuration can't be used, else null.
  */
@@ -43,8 +52,11 @@ export function productionMailProblem(
   env: NodeJS.ProcessEnv = process.env,
 ): string | null {
   if (env.NODE_ENV !== 'production') return null;
+  if (cfg.mailer === 'ses') {
+    return cfg.region ? null : 'no SES region is set';
+  }
   if (cfg.mailer !== 'smtp') {
-    return `the mailer is "${cfg.mailer}", but production needs "smtp"`;
+    return `the mailer is "${cfg.mailer}", but production needs "smtp" or "ses"`;
   }
   if (!cfg.host) return 'no SMTP host is set';
   return null;

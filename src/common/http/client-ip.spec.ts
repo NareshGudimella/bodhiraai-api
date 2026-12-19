@@ -61,6 +61,22 @@ describe('clientIp', () => {
     expect(run({}, APP_SECRET, '/health').passed).toBe(true);
   });
 
+  it("lets the web app's browser origin through without the secret, keeping its own ip", () => {
+    const before = process.env.CORS_ORIGINS;
+    process.env.CORS_ORIGINS = 'https://bodhiraai.com';
+    try {
+      expect(
+        run({ ...visitor, origin: 'https://bodhiraai.com' }, APP_SECRET),
+      ).toEqual({ ip: '10.0.0.5', passed: true, status: null });
+      expect(run({ origin: 'https://evil.example' }, APP_SECRET).status).toBe(
+        403,
+      );
+    } finally {
+      if (before === undefined) delete process.env.CORS_ORIGINS;
+      else process.env.CORS_ORIGINS = before;
+    }
+  });
+
   it('changes nothing when APP_SECRET is not configured', () => {
     expect(run({ ...visitor, 'x-proxy-secret': '' })).toEqual({
       ip: '10.0.0.5',

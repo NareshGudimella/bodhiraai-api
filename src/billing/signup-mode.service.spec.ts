@@ -5,6 +5,7 @@ import { SignupModeService } from './signup-mode.service';
 
 const payments = (over: Partial<PaymentsConfig> = {}): PaymentsConfig => ({
   gateway: 'none',
+  razorpay_merchant_id: null,
   razorpay_key_id: null,
   razorpay_key_secret: null,
   razorpay_webhook_secret: null,

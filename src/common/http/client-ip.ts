@@ -15,6 +15,21 @@ const UPLOAD_STREAM =
   /^\/api\/v1\/content\/lessons\/\d+\/video-upload\/stream$/;
 
 /**
+ * not in legacy (2026-12-06): the web app's signed-in pages (/app) call api.<domain> straight from
+ * the browser, so a request whose Origin is one of CORS_ORIGINS passes without the secret (its
+ * `req.ip` comes from X-Forwarded-For and TRUST_PROXY). A non-browser client can send any Origin,
+ * so this lets anyone reach the API host directly; bearer auth and rate limits still apply.
+ */
+function corsOrigins() {
+  return new Set(
+    (process.env.CORS_ORIGINS ?? '')
+      .split(',')
+      .map((o) => o.trim())
+      .filter(Boolean),
+  );
+}
+
+/**
  * Behind Cloudflare. The edge Worker and the web app's server send
  * PROXY_SECRET (derived from APP_SECRET, purpose `proxy`) in X-Proxy-Secret, plus the visitor's address in X-Client-IP
  * (they reach the API from addresses that can't be listed in TRUST_PROXY).
@@ -29,6 +44,7 @@ const UPLOAD_STREAM =
 export function clientIp() {
   const key = derivedKey('proxy');
   const secret = key ? Buffer.from(key) : null;
+  const origins = corsOrigins();
   return (req: Request, res: Response, next: NextFunction) => {
     if (!secret) return next();
     const given = req.headers['x-proxy-secret'];
@@ -37,7 +53,12 @@ export function clientIp() {
       given.length === secret.length &&
       timingSafeEqual(Buffer.from(given), secret);
     if (!valid) {
-      if (OPEN_PATHS.has(req.path) || UPLOAD_STREAM.test(req.path))
+      const origin = req.headers.origin;
+      if (
+        OPEN_PATHS.has(req.path) ||
+        UPLOAD_STREAM.test(req.path) ||
+        (typeof origin === 'string' && origins.has(origin))
+      )
         return next();
       res.status(403).json({ success: false, message: 'Forbidden.' });
       return;
