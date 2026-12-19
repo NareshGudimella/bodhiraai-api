@@ -31,7 +31,16 @@ export const MAIN_IMAGES: Record<
       path: 'assets/img/logo/bodhira-logo.png',
       label: 'Logo for light backgrounds',
     },
-    { path: 'assets/img/favicon.png', label: 'Favicon' },
+    {
+      path: 'assets/img/favicon.png',
+      label: 'Favicon (browser tab, website and dashboards)',
+      rec: 'Square PNG, at least 64×64 px.',
+    },
+    {
+      path: 'assets/img/favicon-512.png',
+      label: 'App icon (phone home screen, search results)',
+      rec: 'Square PNG, 512×512 px. Left as it is, the favicon above is used once replaced.',
+    },
   ],
   // Not in legacy: photos of the 2026 homepage redesign (bodhiraai-ui public/assets/img/home/).
   'Homepage (2026)': [

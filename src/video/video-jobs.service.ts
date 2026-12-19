@@ -19,6 +19,7 @@ import { encryptSecret } from '../mail/mail-crypto';
 import { RETENTION_DAYS } from './video-session';
 import { StorageService } from '../storage/storage.service';
 import {
+  MissingVideoTool,
   reserveDiskSpace,
   transcodeToHls,
   UnreadableVideo,
@@ -259,6 +260,14 @@ export class VideoJobs
       await this.storage.deletePrivatePrefix(prefix);
       // A file ffprobe can't read fails at once; anything else on the last attempt.
       const unreadable = e instanceof UnreadableVideo;
+      // A host without ffmpeg (a developer's machine on the shared database) must not throw the
+      // upload away: the lesson stays `processing` and the worker's sweep transcodes it.
+      if (e instanceof MissingVideoTool) {
+        this.logger.error(
+          `lesson=${lessonId} not transcoded, upload kept: ${e.message}. Install ffmpeg on this host.`,
+        );
+        throw e;
+      }
       if (final || unreadable) await this.fail(lessonId, key);
       throw unreadable ? new UnrecoverableError(e.message) : e;
     }

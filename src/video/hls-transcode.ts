@@ -60,6 +60,9 @@ export function masterPlaylist(renditions: Rendition[]): string {
 /** The file is not a readable video: retrying cannot help. */
 export class UnreadableVideo extends Error {}
 
+/** ffmpeg or ffprobe isn't installed on this host: nothing is wrong with the upload. */
+export class MissingVideoTool extends Error {}
+
 /**
  * not in legacy (2026-11-29): limits that keep one upload from tying up the worker host
  * (a t4g.small: 2 vCPU, 2 GB). Checked from ffprobe before any encoding starts.
@@ -131,7 +134,12 @@ export function run(
     );
     p.on('error', (e) => {
       clearTimeout(timer);
-      reject(new Error(`${cmd} could not start: ${e.message}`));
+      const text = `${cmd} could not start: ${e.message}`;
+      reject(
+        (e as NodeJS.ErrnoException).code === 'ENOENT'
+          ? new MissingVideoTool(text)
+          : new Error(text),
+      );
     });
     p.on('close', (code) => {
       clearTimeout(timer);
@@ -154,14 +162,22 @@ export async function probeSize(file: string) {
     'error',
     '-select_streams',
     'v:0',
-    '-show_entries',
-    'stream=width,height:stream_side_data=rotation:format=duration',
+    // Whole sections, not `-show_entries`: ffprobe before 6.1 has no `stream_side_data` there and
+    // exits with an error, which would read as "not a video" and throw the upload away.
+    '-show_streams',
+    '-show_format',
     '-of',
     'json',
     file,
   ]).catch((e: Error) => {
     // ffprobe ran and rejected the file (a missing binary stays a retryable error)
-    throw /exited with/.test(e.message) ? new UnreadableVideo(e.message) : e;
+    // and so does an ffprobe that didn't accept our options.
+    const ours = /show_entries|Unrecognized option|Option not found/.test(
+      e.message,
+    );
+    throw /exited with/.test(e.message) && !ours
+      ? new UnreadableVideo(e.message)
+      : e;
   });
   const parsed = JSON.parse(out) as {
     streams?: {
