@@ -408,11 +408,7 @@ export class InvoiceService {
         plan_name:
           plan?.name ??
           `${payment.plan.charAt(0).toUpperCase()}${payment.plan.slice(1)} plan`,
-        cycle: manual
-          ? `${days} days`
-          : days === 30
-            ? 'monthly'
-            : `${days} days`,
+        cycle: manual ? `${days} days` : payment.cycle,
         amount_paise: payment.amount_paise - payment.tax_paise,
         tax_rate_bps: payment.tax_rate_bps,
         tax_paise: payment.tax_paise,

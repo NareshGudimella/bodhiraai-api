@@ -1,15 +1,11 @@
+import { schoolPeriod, type SchoolCycle } from './school-period';
 import { limitsForChange } from './plan-limits';
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { Logger } from '@nestjs/common';
 import { and, asc, eq, isNull, ne } from 'drizzle-orm';
 import { ApiException } from '../common/http/api.exception';
 import { dirtyFields } from '../common/http/eloquent';
-import {
-  dateString,
-  phpJsonDecode,
-  phpJsonEncode,
-  sameJson,
-} from '../common/http/laravel';
+import { phpJsonDecode, phpJsonEncode, sameJson } from '../common/http/laravel';
 import type { Db } from '../db/db';
 import {
   payments as paymentsTable,
@@ -120,13 +116,6 @@ export interface CheckoutPayload {
   currency: string;
 }
 
-const today = () => new Date(`${dateString(new Date())}T00:00:00Z`);
-const daysFromToday = (days: number) => {
-  const d = today();
-  d.setUTCDate(d.getUTCDate() + days);
-  return d;
-};
-
 /** Payment rows and the school plan they pay for (shared by both gateways). */
 abstract class Gateway {
   protected readonly logger = new Logger('Billing');
@@ -155,6 +144,7 @@ abstract class Gateway {
     amountPaise: number,
     currency: string,
     tax: GstPart,
+    cycle: SchoolCycle,
   ) {
     const now = new Date();
     const [row] = await this.db
@@ -165,6 +155,7 @@ abstract class Gateway {
         plan,
         amount_paise: BigInt(amountPaise),
         currency,
+        cycle,
         status: 'pending',
         tax_rate_bps: tax.rate_bps,
         tax_paise: BigInt(tax.paise),
@@ -186,7 +177,7 @@ abstract class Gateway {
   }
 
   /**
-   * The paid branch of applyEvent: the payment covers the next 30 days and the
+   * The paid branch of applyEvent: the payment covers its cycle (schoolPeriod) and the
    * school moves to its plan. Both saves write only changed columns.
    */
   protected async markPaid(
@@ -194,12 +185,23 @@ abstract class Gateway {
     gatewayPaymentId: unknown,
     event: Event,
   ) {
+    const school =
+      payment.school_id === null
+        ? null
+        : await this.db.query.schools.findFirst({
+            where: eq(schoolsTable.id, payment.school_id),
+          });
+    const period = schoolPeriod(
+      school,
+      payment.plan,
+      payment.cycle === 'yearly' ? 'yearly' : 'monthly',
+    );
     const fields = {
       gateway_payment_id:
         gatewayPaymentId === null ? null : scalarString(gatewayPaymentId),
       status: 'paid',
-      period_start: today(),
-      period_end: daysFromToday(30),
+      period_start: period.start,
+      period_end: period.end,
     };
     const meta = phpJsonEncode(event);
     const changed: Record<string, unknown> = dirtyFields(payment, fields);
@@ -271,6 +273,7 @@ abstract class Gateway {
       plan,
       plan_expires_at: expires,
       status: 'active',
+      payment_due: false, // not in legacy (2026-12-19)
       ...(await limitsForChange(this.db, school, plan)), // not in legacy (2026-12-19)
     });
     if (!Object.keys(changed).length) return;
@@ -314,6 +317,7 @@ export class RazorpayGateway extends Gateway {
     amountPaise: number,
     currency = 'INR',
     tax: GstPart = NO_GST,
+    cycle: SchoolCycle = 'monthly',
   ): Promise<CheckoutPayload> {
     if (!this.isConfigured()) assertDemoBilling(this.cfg);
     const payment = await this.pendingPayment(
@@ -322,6 +326,7 @@ export class RazorpayGateway extends Gateway {
       amountPaise,
       currency,
       tax,
+      cycle,
     );
 
     if (!this.isConfigured()) {
@@ -509,6 +514,7 @@ export class StripeGateway extends Gateway {
     amountPaise: number,
     currency = 'INR',
     tax: GstPart = NO_GST,
+    cycle: SchoolCycle = 'monthly',
   ): Promise<CheckoutPayload> {
     if (!this.isConfigured()) assertDemoBilling(this.cfg);
     const payment = await this.pendingPayment(
@@ -517,6 +523,7 @@ export class StripeGateway extends Gateway {
       amountPaise,
       currency,
       tax,
+      cycle,
     );
 
     if (!this.isConfigured()) {
@@ -540,7 +547,7 @@ export class StripeGateway extends Gateway {
     const form = new URLSearchParams({
       mode: 'payment',
       'line_items[0][price_data][currency]': currency.toLowerCase(),
-      'line_items[0][price_data][product_data][name]': `Bodhira ${plan} plan`,
+      'line_items[0][price_data][product_data][name]': `Bodhira ${plan} plan (${cycle})`,
       'line_items[0][price_data][unit_amount]': String(amountPaise),
       'line_items[0][quantity]': '1',
       success_url: `${web}/billing/success?payment_id=${payment.id}`,

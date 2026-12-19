@@ -114,6 +114,7 @@ export const PLATFORM_ONLY_FIELDS = [
   'max_students',
   'ai_daily_token_limit',
   'max_branches',
+  'payment_due',
 ];
 export function withoutPlatformFields<T>(actor: users, obj: T): T {
   if (actor.role !== (Role.Sales as string) || !obj || typeof obj !== 'object')
@@ -141,7 +142,11 @@ export class SuperService {
       where: and(BILLED_SCHOOL, eq(schoolsTable.status, 'active')),
       orderBy: [asc(schoolsTable.id)],
     });
-    const mrr = active.reduce((n, s) => n + (PLAN_PRICING[s.plan] ?? 0), 0);
+    // not in legacy (2026-12-19): a plan that isn't paid yet earns nothing.
+    const mrr = active.reduce(
+      (n, s) => n + (s.payment_due ? 0 : (PLAN_PRICING[s.plan] ?? 0)),
+      0,
+    );
     const since = (days: number) => new Date(Date.now() - days * 86_400_000);
 
     const insights = await dashboardInsights(
@@ -408,6 +413,10 @@ export class SuperService {
         state: s('state'),
         country: s('country') ?? 'India',
         plan: s('plan') ?? 'free',
+        // not in legacy (2026-12-19): nothing is owed on Free.
+        payment_due:
+          (PLAN_PRICING[s('plan') ?? 'free'] ?? 0) > 0 &&
+          [true, 1, '1', 'true'].includes(data.payment_due as string),
         plan_expires_at: dateValue(data.plan_expires_at),
         // Only the web form sends these (the API validates them away).
         max_teachers: int(data.max_teachers ?? limits.max_teachers ?? 10),
@@ -536,6 +545,8 @@ export class SuperService {
       if (k === 'max_branches' && data[k] === null) continue; // NOT NULL
       if (k in data) fields[k] = data[k] === null ? null : int(data[k]);
     }
+    // not in legacy (2026-12-19): moved to Free, so nothing is owed any more.
+    if (fields.plan === 'free') fields.payment_due = false;
     const dirty = dirtyFields(school, fields);
     if (!Object.keys(dirty).length) return school;
     const [row] = await this.db
@@ -691,7 +702,8 @@ export class SuperService {
       orderBy: [asc(schoolsTable.id)],
     });
     const groups = new Map<string, schools[]>();
-    for (const s of all) groups.set(s.plan, [...(groups.get(s.plan) ?? []), s]);
+    for (const s of all.filter((x) => !x.payment_due))
+      groups.set(s.plan, [...(groups.get(s.plan) ?? []), s]);
     const byPlan = [...groups.entries()]
       .map(([plan, list]) => ({
         plan,

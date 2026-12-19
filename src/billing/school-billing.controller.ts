@@ -1,3 +1,4 @@
+import { schoolPeriod, type SchoolCycle } from './school-period';
 import { limitsForChange } from './plan-limits';
 import {
   Body,
@@ -44,6 +45,7 @@ import { myDesc, mySum } from '../db/helpers';
 import {
   invoices as invoicesTable,
   payments as paymentsTable,
+  plans as plansTable,
   schools as schoolsTable,
   users as usersTable,
 } from '../db/schema';
@@ -55,7 +57,6 @@ import { InvoiceService, deliveryState } from './invoice.service';
 import { NoticeMail } from '../mail/notice-mail.service';
 
 const PLANS = `in:${Object.keys(PLAN_PRICING).join(',')}`;
-const today = () => new Date(`${dateString(new Date())}T00:00:00Z`);
 
 /**
  * New endpoints for the legacy web-only school billing (Web\BillingController):
@@ -86,6 +87,19 @@ export class SchoolBillingController {
         where: and(eq(schoolsTable.id, id), isNull(schoolsTable.deleted_at)),
         orderBy: [asc(schoolsTable.id)],
       })) ?? null
+    );
+  }
+
+  /** not in legacy (2026-12-19): ₹ a year per school plan, from Plans & pricing (only plans that have one). */
+  private async yearlyPrices(): Promise<Record<string, number>> {
+    const rows = await this.db.query.plans.findMany({
+      where: eq(plansTable.audience, 'school'),
+      columns: { key: true, yearly_price: true },
+    });
+    return Object.fromEntries(
+      rows
+        .map((p) => [p.key.replace(/^school_/, ''), p.yearly_price] as const)
+        .filter(([k, n]) => n > 0 && k !== 'free' && k in PLAN_PRICING),
     );
   }
 
@@ -132,6 +146,7 @@ export class SchoolBillingController {
         };
       }),
       pricing: PLAN_PRICING,
+      pricing_yearly: await this.yearlyPrices(), // not in legacy (2026-12-19)
       gst_rate_pct: (await this.billing.gstBps('school')) / 100, // not in legacy (2026-12-05)
       gateway: gateway.name(),
       configured: gateway.isConfigured(),
@@ -206,6 +221,7 @@ export class SchoolBillingController {
     const data = await laravelValidate(this.db, body, {
       plan: ['required', PLANS],
       gateway: ['nullable', 'in:razorpay,stripe'],
+      cycle: ['nullable', 'in:monthly,yearly'], // not in legacy (2026-12-19)
     });
     const school = await this.school(user);
     if (!school) {
@@ -217,8 +233,23 @@ export class SchoolBillingController {
     assertNotDirect(school, 'be billed as a school'); // not in legacy
 
     const plan = data.plan as string;
-    const amount = this.billing.priceForPlan(plan);
-    if (amount === 0) {
+    const cycle: SchoolCycle = data.cycle === 'yearly' ? 'yearly' : 'monthly';
+    const amount =
+      cycle === 'yearly'
+        ? ((await this.yearlyPrices())[plan] ?? 0) * 100
+        : this.billing.priceForPlan(plan);
+    if (amount === 0 && plan !== 'free')
+      throw ValidationFailed.field(
+        'cycle',
+        'This plan has no yearly price. Choose monthly.',
+      );
+    if (amount === 0 || plan === 'free') {
+      // not in legacy (2026-12-19): Free is not a way around an unpaid plan.
+      if (school.payment_due)
+        throw ValidationFailed.field(
+          'plan',
+          'Pay the plan first. Contact Bodhira to move to Free.',
+        );
       const changed = dirtyFields(school, { plan: 'free' });
       if (Object.keys(changed).length) {
         await this.db
@@ -237,10 +268,14 @@ export class SchoolBillingController {
     const tax = gstOn(amount, bps);
     try {
       return ok(
-        await gateway.createCheckout(school, plan, amount + tax, 'INR', {
-          rate_bps: bps,
-          paise: tax,
-        }),
+        await gateway.createCheckout(
+          school,
+          plan,
+          amount + tax,
+          'INR',
+          { rate_bps: bps, paise: tax },
+          cycle,
+        ),
       );
     } catch (e) {
       // security: not in legacy: the gateway's error (raw response bodies, config
@@ -413,14 +448,14 @@ export class SchoolBillingController {
     const data = await laravelValidate(this.db, body, {
       plan: ['required', PLANS],
       days: ['required', 'integer', 'min:1', 'max:730'],
-      amount_paise: ['required', 'integer', 'min:0', 'max:100000000'],
+      amount_paise: ['required', 'integer', 'min:0', 'max:1000000000'],
       note: ['nullable', 'string', 'max:255'],
       max_branches: ['nullable', 'integer', 'min:1', 'max:1000'], // not in legacy
     });
     const plan = data.plan as string;
-    const start = today();
-    const end = today();
-    end.setUTCDate(end.getUTCDate() + Math.trunc(Number(data.days)));
+    const { start, end } = schoolPeriod(school, plan, {
+      days: Math.trunc(Number(data.days)),
+    });
     const now = new Date();
     const amount = Math.trunc(Number(data.amount_paise));
     // not in legacy (2026-12-06): the amount entered includes GST at the school rate.
@@ -470,6 +505,7 @@ export class SchoolBillingController {
       plan,
       plan_expires_at: end,
       status: 'active',
+      payment_due: false, // not in legacy (2026-12-19)
       ...(await limitsForChange(this.db, school, plan)), // not in legacy (2026-12-19)
       // The form always sends the current number: only a changed one overrides the plan's.
       ...(data.max_branches != null &&

@@ -253,6 +253,13 @@
       "when": 1797694162655,
       "tag": "0035_plan_limits",
       "breakpoints": true
+    },
+    {
+      "idx": 36,
+      "version": "7",
+      "when": 1797698107555,
+      "tag": "0036_school_payment_due",
+      "breakpoints": true
     }
   ]
 }

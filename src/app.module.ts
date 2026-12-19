@@ -10,6 +10,7 @@ import { BillingModule } from './billing/billing.module';
 import { ChatModule } from './chat/chat.module';
 import { CmsModule } from './cms/cms.module';
 import { RateLimiterModule } from './common/rate-limiter';
+import { SchoolPaymentGuard } from './common/guards/school-payment.guard';
 import { PasswordChangeGuard } from './common/guards/password-change.guard';
 import { RouteBindingGuard } from './common/guards/route-binding.guard';
 import { RolesGuard } from './common/guards/roles.guard';
@@ -74,6 +75,8 @@ import { ReportsModule } from './reports/reports.module';
     { provide: APP_GUARD, useClass: TokenAuthGuard },
     // not in legacy (2026-12-06): a temporary password must be changed first.
     { provide: APP_GUARD, useClass: PasswordChangeGuard },
+    // not in legacy (2026-12-19): an institution that hasn't paid can only pay.
+    { provide: APP_GUARD, useClass: SchoolPaymentGuard },
     { provide: APP_GUARD, useClass: RolesGuard },
     // Last: slugs and public ids in route params become ids for everything after.
     { provide: APP_GUARD, useClass: RouteBindingGuard },

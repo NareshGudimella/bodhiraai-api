@@ -382,6 +382,7 @@ export class NoticeMail {
     name: string;
     email: string | null;
     code: string | null;
+    payment_due?: boolean;
   }) {
     return this.guard('Institution created', () =>
       this.designed(
@@ -393,6 +394,11 @@ export class NoticeMail {
           heading: 'Welcome to Bodhira.ai',
           paragraphs: [
             `${school.name} has been set up on Bodhira.ai.`,
+            ...(school.payment_due
+              ? [
+                  'The plan is not paid yet. Your Institution Admin can sign in and pay it under Billing; everything else opens after the payment.',
+                ]
+              : []),
             'Each Institution Admin gets a separate email with their own sign-in details. They can then add teachers, students and classes.',
           ],
           box: {

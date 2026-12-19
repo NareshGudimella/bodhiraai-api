@@ -63,6 +63,9 @@ const SCHOOL_RULES = {
   max_branches: ['nullable', 'integer', 'min:1', 'max:1000'], // not in legacy
 };
 
+/** not in legacy (2026-12-19), create only: the plan isn't paid yet, so only Billing opens until it is. */
+const PAYMENT_DUE = { payment_due: ['nullable', 'boolean'] };
+
 /** Web\SuperAdminController's school form: the API rules plus limits, syllabi and a logo. */
 const WEB_SCHOOL_RULES = {
   ...SCHOOL_RULES,
@@ -79,6 +82,7 @@ const { name: schoolName, ...afterName } = WEB_SCHOOL_RULES;
 const WEB_CREATE_RULES = {
   name: schoolName,
   code: ['nullable', 'string', 'max:20', 'unique:schools,code'],
+  ...PAYMENT_DUE,
   ...afterName,
 };
 
@@ -143,6 +147,7 @@ export class SuperController {
           code: s.code,
           email: s.email,
           plan: s.plan,
+          payment_due: s.payment_due, // not in legacy (2026-12-19)
           status: s.status,
           users_count: s.users_count,
           classes_count: s.classes_count,
@@ -188,6 +193,7 @@ export class SuperController {
       {
         ...SCHOOL_RULES,
         code: ['nullable', 'string', 'max:20', 'unique:schools,code'],
+        ...PAYMENT_DUE,
       },
     );
     const s = await this.sup.createSchool(data, user);

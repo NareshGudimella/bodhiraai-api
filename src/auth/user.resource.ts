@@ -51,6 +51,7 @@ export function userResource(
               name: user.schools.name,
               code: user.schools.code,
               max_branches: user.schools.max_branches, // not in legacy: multi-branch when > 1
+              payment_due: user.schools.payment_due, // not in legacy (2026-12-19): only Billing opens until it pays
               logo: signedFileUrl(user.schools.logo), // security: not in legacy: signed private-file link
               // not in legacy (2026-12-05): white-label name, logo and theme, for everyone in the institute.
               branding: schoolBranding(user.schools),

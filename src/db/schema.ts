@@ -1364,6 +1364,8 @@ export const payments = pgTable(
     user_id: bigint('user_id', { mode: 'bigint' }),
     subscription_id: bigint('subscription_id', { mode: 'bigint' }),
     kind: text('kind').notNull().default('school'), // 'school' | 'individual'
+    // not in legacy (2026-12-19): what a school payment covers: 'monthly' (30 days) | 'yearly'
+    cycle: text('cycle').notNull().default('monthly'),
     method: text('method'), // card / upi / netbanking / wallet, when the gateway says
     failure_reason: text('failure_reason'),
     paid_at: timestamp('paid_at', { mode: 'date', precision: 0 }),
@@ -1744,6 +1746,8 @@ export const schools = pgTable(
     created_by: bigint('created_by', { mode: 'bigint' }),
     // not in legacy: multi-branch when > 1; set by accounts and the Super Admin only.
     max_branches: integer('max_branches').notNull().default(1),
+    // not in legacy (2026-12-19): created as "Not paid": only Billing opens until the plan is paid.
+    payment_due: boolean('payment_due').notNull().default(false),
     created_at: timestamp('created_at', { mode: 'date', precision: 0 }),
     updated_at: timestamp('updated_at', { mode: 'date', precision: 0 }),
     deleted_at: timestamp('deleted_at', { mode: 'date', precision: 0 }),
