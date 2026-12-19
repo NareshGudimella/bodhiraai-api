@@ -1,3 +1,4 @@
+import { planLimits } from '../billing/plan-limits';
 import { IMAGE_MAX_SIDE } from '../storage/image-fit';
 import { Inject, Injectable } from '@nestjs/common';
 import os from 'node:os';
@@ -393,6 +394,8 @@ export class SuperService {
   async createSchool(data: Record<string, unknown>, actor?: users) {
     const s = (k: string) => (typeof data[k] === 'string' ? data[k] : null);
     const now = new Date();
+    // not in legacy (2026-12-19): limits that were not typed come from the chosen plan.
+    const limits = await planLimits(this.db, s('plan') ?? 'free');
     const [row] = await this.db
       .insert(schoolsTable)
       .values({
@@ -407,9 +410,9 @@ export class SuperService {
         plan: s('plan') ?? 'free',
         plan_expires_at: dateValue(data.plan_expires_at),
         // Only the web form sends these (the API validates them away).
-        max_teachers: int(data.max_teachers ?? 10),
-        max_students: int(data.max_students ?? 500),
-        max_branches: int(data.max_branches ?? 1) || 1,
+        max_teachers: int(data.max_teachers ?? limits.max_teachers ?? 10),
+        max_students: int(data.max_students ?? limits.max_students ?? 500),
+        max_branches: int(data.max_branches ?? limits.max_branches ?? 1) || 1,
         created_by: actor?.id ?? null, // not in legacy: drives Sales visibility
         ai_daily_token_limit: int(
           data.ai_daily_token_limit ??

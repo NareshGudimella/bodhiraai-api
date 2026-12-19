@@ -166,7 +166,19 @@ export const SETTINGS_SCHEMA: Record<
       },
       {
         key: 'account_created',
-        label: 'Email when an administrator creates an account',
+        label: 'Email sign-in details when an administrator creates an account',
+        type: 'boolean',
+        default: true,
+      },
+      {
+        key: 'school_created',
+        label: 'Email an institution when it is created',
+        type: 'boolean',
+        default: true,
+      },
+      {
+        key: 'branch_created',
+        label: 'Email the institution and its admins when a branch is created',
         type: 'boolean',
         default: true,
       },

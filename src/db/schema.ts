@@ -1510,6 +1510,10 @@ export const plans = pgTable(
       .notNull()
       .default(0),
     trial_days: integer('trial_days').notNull().default(0),
+    // not in legacy (2026-12-19): what a school plan allows (null: not set).
+    max_teachers: integer('max_teachers'),
+    max_students: integer('max_students'),
+    max_branches: integer('max_branches'),
     is_featured: boolean('is_featured').notNull().default(false),
     is_active: boolean('is_active').notNull().default(true),
     sort_order: integer('sort_order').notNull().default(0),

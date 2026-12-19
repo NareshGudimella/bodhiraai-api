@@ -524,15 +524,20 @@ export class AdminService {
         username,
         ...(invite
           ? { password: await hashPassword(randomBytes(32).toString('hex')) }
-          : s('password') && { password: await hashPassword(s('password')!) }),
+          : s('password') && {
+              password: await hashPassword(s('password')!),
+              // not in legacy (2026-12-19): it is emailed to them, so it only works until the first sign-in.
+              must_change_password: true,
+            }),
         // not in legacy (2026-12-05): a student an admin adds finishes onboarding on first sign-in.
         ...(role === (Role.Student as string) && { onboarded_at: null }),
         created_at: now,
         updated_at: now,
       })
       .returning();
-    // not in legacy (2026-12-06): an account made with a password tells its owner (never the password).
-    if (!invite && s('password')) void this.notices?.accountCreated(row);
+    // not in legacy (2026-12-06): an account made with a password emails its owner the sign-in details.
+    if (!invite && s('password'))
+      void this.notices?.accountCreated(row, s('password'));
     // not in legacy: fixes a gap, an admin-added Direct student got no subscription
     // (so the paywall locked them out). Same trial as self sign-up.
     if (

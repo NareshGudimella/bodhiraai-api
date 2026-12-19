@@ -12,6 +12,7 @@ import {
 import { CurrentUser, Roles } from '../common/decorators/auth.decorators';
 import { Client, type ClientInfo } from '../common/decorators/client.decorator';
 import { AuditService } from '../cms/audit.service';
+import { NoticeMail } from '../mail/notice-mail.service';
 import { ok } from '../common/http/api-response';
 import { laravelValidate } from '../common/http/laravel-validator';
 import { Role, RoleGroups } from '../common/roles';
@@ -39,6 +40,7 @@ export class SchoolBranchesController {
     private readonly branches: BranchesService,
     @Inject(DB) private readonly db: Db,
     private readonly audit: AuditService,
+    private readonly notices: NoticeMail,
   ) {}
 
   @Get()
@@ -70,6 +72,7 @@ export class SchoolBranchesController {
       { type: BRANCH_MODEL, id: b.id },
       { school_id: Number(school.id), name: b.name },
     );
+    void this.notices.branchCreated(school, b); // not in legacy (2026-12-19)
     return ok(branchResource(b), 'Branch created.');
   }
 

@@ -1,3 +1,4 @@
+import { limitsForChange } from './plan-limits';
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { Logger } from '@nestjs/common';
 import { and, asc, eq, isNull, ne } from 'drizzle-orm';
@@ -270,6 +271,7 @@ abstract class Gateway {
       plan,
       plan_expires_at: expires,
       status: 'active',
+      ...(await limitsForChange(this.db, school, plan)), // not in legacy (2026-12-19)
     });
     if (!Object.keys(changed).length) return;
     await this.db

@@ -93,7 +93,7 @@ export class SchoolAdminsController {
     await this.audit.log(user, client, 'user.password_set', subject, {
       via: 'school_admin.created',
     });
-    void this.notices.accountCreated(u); // not in legacy (2026-12-06)
+    void this.notices.accountCreated(u, data.password as string); // not in legacy (2026-12-06)
     return ok(schoolAdminResource(u), 'School Admin created.');
   }
 

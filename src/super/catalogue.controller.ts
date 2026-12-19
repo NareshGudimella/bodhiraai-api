@@ -42,6 +42,7 @@ import {
   subjects,
   syllabi as syllabiTable,
 } from '../db/schema';
+import { PLAN_LIMITS } from '../billing/plan-limits';
 import type { boards, plans, syllabi, users } from '../db/types';
 import { strRandom, strSlug } from '../storage/laravel-str';
 
@@ -523,6 +524,10 @@ export class CatalogueController {
       is_featured: ['nullable', 'boolean'],
       is_active: ['nullable', 'boolean'],
       sort_order: ['nullable', 'integer', 'min:0', 'max:9999'],
+      // not in legacy (2026-12-19): the ceilings of the institution form.
+      max_teachers: ['nullable', 'integer', 'min:1', 'max:100000'],
+      max_students: ['nullable', 'integer', 'min:1', 'max:1000000'],
+      max_branches: ['nullable', 'integer', 'min:1', 'max:1000'],
     });
   }
 
@@ -548,6 +553,15 @@ export class CatalogueController {
       is_featured: phpBool(data.is_featured ?? false),
       is_active: phpBool(data.is_active ?? true),
       sort_order: int(data.sort_order ?? 0),
+      // Not sent: unchanged. Only school plans have limits.
+      ...Object.fromEntries(
+        PLAN_LIMITS.filter((k) => k in data || data.audience !== 'school').map(
+          (k) => [
+            k,
+            data.audience === 'school' && data[k] != null ? int(data[k]) : null,
+          ],
+        ),
+      ),
     };
   }
 

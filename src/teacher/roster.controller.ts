@@ -166,7 +166,7 @@ export class RosterController {
       await this.input(data, avatar),
     );
     if (data.password) {
-      void this.notices.accountCreated(student); // not in legacy (2026-12-06)
+      void this.notices.accountCreated(student, data.password as string); // not in legacy (2026-12-06)
       await this.auditPassword(user, client, student, 'teacher.roster.create');
     }
     return ok(

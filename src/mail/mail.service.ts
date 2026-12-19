@@ -8,6 +8,8 @@ export interface MailMessage {
   to: { address: string; name?: string | null };
   subject: string;
   text: string;
+  /** not in legacy (2026-12-19): the designed version; `text` is always sent with it. */
+  html?: string;
   attachments?: { filename: string; content: Buffer; contentType: string }[];
 }
 
@@ -166,6 +168,7 @@ export class MailService {
         : message.to.address,
       subject: message.subject,
       text: message.text,
+      html: message.html,
       attachments: message.attachments,
     });
   }

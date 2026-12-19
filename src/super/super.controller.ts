@@ -26,6 +26,8 @@ import { toModel } from '../common/http/eloquent';
 import { iso8601 } from '../common/http/laravel';
 import { laravelValidate } from '../common/http/laravel-validator';
 import { AuditService } from '../cms/audit.service';
+import { planLimits, type PlanLimits } from '../billing/plan-limits';
+import { NoticeMail } from '../mail/notice-mail.service';
 import { Client, type ClientInfo } from '../common/decorators/client.decorator';
 import { adminLoginAsEnabled, setAdminLoginAs } from '../admin/login-as';
 import { pageFrom, pageMeta } from '../common/http/paginate';
@@ -95,6 +97,7 @@ export class SuperController {
     private readonly sup: SuperService,
     @Inject(DB) private readonly db: Db,
     private readonly audit: AuditService,
+    private readonly notices: NoticeMail,
   ) {}
 
   /** Route-model binding for School (soft-deleted schools 404; Sales: its own only, else 404). */
@@ -188,6 +191,7 @@ export class SuperController {
       },
     );
     const s = await this.sup.createSchool(data, user);
+    void this.notices.schoolCreated(s); // not in legacy (2026-12-19)
     return ok({ id: s.id, slug: s.slug, code: s.code }, 'School created.');
   }
 
@@ -227,7 +231,18 @@ export class SuperController {
       // not in legacy: the web plan select shows each plan's monthly price
       ...(user.role === (Role.Sales as string)
         ? {}
-        : { plan_prices: PLAN_PRICING }),
+        : {
+            plan_prices: PLAN_PRICING,
+            // not in legacy (2026-12-19): picking a plan fills in its limits
+            plan_limits: Object.fromEntries(
+              await Promise.all(
+                Object.keys(PLAN_PRICING).map(async (p) => [
+                  p,
+                  await planLimits(this.db, p),
+                ]),
+              ),
+            ) as Record<string, PlanLimits>,
+          }),
     });
   }
 
@@ -249,6 +264,7 @@ export class SuperController {
       [LOGO_RULE],
     );
     let s = await this.sup.createSchool(data, user);
+    void this.notices.schoolCreated(s); // not in legacy (2026-12-19)
     if (Array.isArray(data.syllabi) && data.syllabi.length) {
       await this.sup.syncSyllabi(s, data.syllabi);
     }

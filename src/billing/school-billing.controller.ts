@@ -1,3 +1,4 @@
+import { limitsForChange } from './plan-limits';
 import {
   Body,
   Controller,
@@ -469,9 +470,12 @@ export class SchoolBillingController {
       plan,
       plan_expires_at: end,
       status: 'active',
-      ...(data.max_branches != null && {
-        max_branches: Math.trunc(Number(data.max_branches)),
-      }),
+      ...(await limitsForChange(this.db, school, plan)), // not in legacy (2026-12-19)
+      // The form always sends the current number: only a changed one overrides the plan's.
+      ...(data.max_branches != null &&
+        Math.trunc(Number(data.max_branches)) !== school.max_branches && {
+          max_branches: Math.trunc(Number(data.max_branches)),
+        }),
     });
     if (Object.keys(changed).length) {
       await this.db

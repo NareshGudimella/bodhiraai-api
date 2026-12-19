@@ -286,7 +286,7 @@ describe('Transactional emails (e2e)', () => {
         .set(as('admin'))
         .send({ role: 'student', name: 'Ravi K', grade: '9', ...extra });
 
-    it('admin create with a password: who, sign-in, never the password', async () => {
+    it('admin create with a password: who, sign-in and the temporary password', async () => {
       const res = await create({
         email: email('c1'),
         password: NEW,
@@ -297,8 +297,7 @@ describe('Transactional emails (e2e)', () => {
       expect(m.subject).toBe('Your Bodhira.ai account is ready');
       expect(m.text).toContain(`Tem School ${tag}`);
       expect(m.text).toContain(email('c1'));
-      expect(m.text).toContain('temporary password');
-      expect(m.text).not.toContain(NEW);
+      expect(m.text).toContain(`Temporary password: ${NEW}`);
     });
 
     it('not for the invite path, not when switched off, not without an email', async () => {

@@ -1,5 +1,5 @@
 import { Inject, Injectable, Logger } from '@nestjs/common';
-import { asc, eq } from 'drizzle-orm';
+import { and, asc, eq } from 'drizzle-orm';
 import { schoolBranding } from '../common/branding';
 import type { ClientInfo } from '../common/decorators/client.decorator';
 import { SettingsService } from '../cms/settings.service';
@@ -10,7 +10,9 @@ import {
   templateParams,
   type WhatsappTemplateKey,
 } from '../integrations/whatsapp-templates';
-import { plans, schools } from '../db/schema';
+import { Role } from '../common/roles';
+import { plans, schools, users } from '../db/schema';
+import { renderEmail, type EmailDesign } from './email-html';
 import { MailService } from './mail.service';
 
 /** The `emails.*` switches in Web Studio (all on until an admin saves the group). */
@@ -23,7 +25,9 @@ export type NoticeFlag =
   | 'newsletter_welcome'
   | 'plan_reminders'
   | 'payment_failed'
-  | 'plan_activated';
+  | 'plan_activated'
+  | 'school_created'
+  | 'branch_created';
 
 type Person = {
   email: string | null;
@@ -34,6 +38,15 @@ type Recipients = { name: string; emails: string[]; phones?: string[] };
 type AccountPerson = Person & {
   school_id: bigint | null;
   username?: string | null;
+  role?: string | null;
+};
+
+const ROLE_LABEL: Record<string, string> = {
+  [Role.Admin]: 'Institution Admin',
+  [Role.BranchManager]: 'Branch Manager',
+  [Role.Teacher]: 'Teacher',
+  [Role.Student]: 'Student',
+  [Role.Parent]: 'Parent',
 };
 
 export const webUrl = () =>
@@ -201,16 +214,17 @@ export class NoticeMail {
     to: Person,
     subject: string,
     lines: string[],
+    html?: (help: string[]) => string,
   ) {
     try {
       if (!to.email) return false;
       if (flag && !(await this.enabled(flag))) return false;
+      const help = await this.help();
       await this.mail.send({
         to: { address: to.email, name: to.name },
         subject: oneLine(subject),
-        text: [...lines, ...(await this.help()), '', 'Team Bodhira.ai'].join(
-          '\n',
-        ),
+        text: [...lines, ...help, '', 'Team Bodhira.ai'].join('\n'),
+        ...(html && { html: html(help.filter(Boolean)) }),
       });
       return true;
     } catch (e) {
@@ -219,6 +233,24 @@ export class NoticeMail {
       );
       return false;
     }
+  }
+
+  /** `notify` with the designed page; the plain text is made from the same content. */
+  private designed(
+    flag: NoticeFlag,
+    to: Person,
+    subject: string,
+    d: EmailDesign,
+  ) {
+    const lines = [
+      ...d.paragraphs.flatMap((p) => [p, '']),
+      ...(d.box ? d.box.rows.map(([k, v]) => `${k}: ${v}`) : []),
+      ...(d.button ? ['', `${d.button.label}: ${d.button.url}`] : []),
+      ...(d.note ? ['', d.note] : []),
+    ];
+    return this.notify(flag, to, subject, lines, (footer) =>
+      renderEmail({ ...d, footer }),
+    );
   }
 
   /** The user's institute (name, sign-in page when it turned branding on); Bodhira Direct and no school read as Bodhira.ai. */
@@ -290,12 +322,22 @@ export class NoticeMail {
     );
   }
 
-  /** E3: someone else made the account with a password they hand over themselves; never the password. */
-  accountCreated(user: AccountPerson) {
-    return this.guard('Account created', () => this.sendAccountCreated(user));
+  /**
+   * E3: someone else made the account. `password` is the temporary one they set: the owner's
+   * decision (2026-12-19) is to email it with the sign-in address. Callers must also set
+   * `must_change_password`, so it stops working after the first sign-in. Email only: it never
+   * goes to WhatsApp or the log.
+   */
+  accountCreated(user: AccountPerson, password?: string | null) {
+    return this.guard('Account created', () =>
+      this.sendAccountCreated(user, password || null),
+    );
   }
 
-  private async sendAccountCreated(user: AccountPerson) {
+  private async sendAccountCreated(
+    user: AccountPerson,
+    password: string | null,
+  ) {
     const { name, loginUrl } = await this.institute(user.school_id);
     await this.whatsapp(
       'account_created',
@@ -304,21 +346,123 @@ export class NoticeMail {
       [user.name ?? 'there', name, loginUrl],
     );
     if (!user.email) return false;
-    return this.notify(
+    const role = ROLE_LABEL[user.role ?? ''];
+    const rows: [string, string][] = [
+      ...(role ? [['Role', role] as [string, string]] : []),
+      ['Email', user.email],
+      ...(user.username
+        ? [['Username', user.username] as [string, string]]
+        : []),
+      ...(password
+        ? [['Temporary password', password] as [string, string]]
+        : []),
+    ];
+    return this.designed(
       'account_created',
       user,
       'Your Bodhira.ai account is ready',
-      [
-        `Hi ${user.name ?? 'there'},`,
-        '',
-        `${name} created a Bodhira.ai account for you.`,
-        '',
-        `Sign in with: ${user.email}${user.username ? ` or ${user.username}` : ''}`,
-        `Sign in at: ${loginUrl}`,
-        '',
-        "Your administrator will give you a temporary password; you'll set your own when you first sign in.",
-      ],
+      {
+        preview: `Your sign-in details for ${name}`,
+        heading: 'Your account is ready',
+        paragraphs: [
+          `Hi ${user.name ?? 'there'},`,
+          `${name} created a Bodhira.ai account for you.`,
+        ],
+        box: { title: 'Your sign-in details', rows },
+        button: { label: 'Sign in', url: loginUrl },
+        note: password
+          ? "You'll choose your own password when you first sign in. Don't share or forward this email."
+          : "Your administrator will give you a temporary password; you'll set your own when you first sign in.",
+      },
     );
+  }
+
+  /** E8 (2026-12-19): a new institution, to its own address. Its admins' sign-in details go to each admin (E3). */
+  schoolCreated(school: {
+    name: string;
+    email: string | null;
+    code: string | null;
+  }) {
+    return this.guard('Institution created', () =>
+      this.designed(
+        'school_created',
+        { email: school.email, name: school.name },
+        `${school.name} is now on Bodhira.ai`,
+        {
+          preview: 'Your institution has been set up',
+          heading: 'Welcome to Bodhira.ai',
+          paragraphs: [
+            `${school.name} has been set up on Bodhira.ai.`,
+            'Each Institution Admin gets a separate email with their own sign-in details. They can then add teachers, students and classes.',
+          ],
+          box: {
+            title: 'Your institution',
+            rows: [
+              ['Name', school.name],
+              ...(school.code
+                ? [['Institution code', school.code] as [string, string]]
+                : []),
+            ],
+          },
+          button: { label: 'Go to sign in', url: `${webUrl()}/login` },
+        },
+      ),
+    );
+  }
+
+  /** E9 (2026-12-19): a new branch, to the institution's address and its active admins (one mail per address). */
+  branchCreated(
+    school: { id: bigint; name: string; email: string | null },
+    branch: {
+      name: string;
+      code: string | null;
+      address: string | null;
+      city: string | null;
+      state: string | null;
+    },
+  ) {
+    return this.guard('Branch created', async () => {
+      const admins = await this.db.query.users.findMany({
+        where: and(
+          eq(users.school_id, school.id),
+          eq(users.role, Role.Admin),
+          eq(users.status, 'active'),
+        ),
+        columns: { name: true, email: true },
+      });
+      const to = new Map<string, Person>();
+      for (const p of [...admins, { name: school.name, email: school.email }])
+        if (p.email && !to.has(p.email.toLowerCase()))
+          to.set(p.email.toLowerCase(), p);
+      const place = [branch.address, branch.city, branch.state]
+        .filter(Boolean)
+        .join(', ');
+      for (const person of to.values())
+        await this.designed(
+          'branch_created',
+          person,
+          `New branch added: ${branch.name}`,
+          {
+            preview: `${branch.name} was added to ${school.name}`,
+            heading: 'A new branch was added',
+            paragraphs: [
+              `Hi ${person.name ?? 'there'},`,
+              `${branch.name} is now a branch of ${school.name}. You can add a branch manager, teachers and students to it.`,
+            ],
+            box: {
+              title: 'Branch details',
+              rows: [
+                ['Branch', branch.name],
+                ...(branch.code
+                  ? [['Branch code', branch.code] as [string, string]]
+                  : []),
+                ...(place ? [['Address', place] as [string, string]] : []),
+              ],
+            },
+            button: { label: 'Go to sign in', url: `${webUrl()}/login` },
+          },
+        );
+    });
   }
 
   /**
