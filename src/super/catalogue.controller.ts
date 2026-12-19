@@ -505,6 +505,9 @@ export class CatalogueController {
   }
 
   private validatePlan(body: unknown, plan?: plans) {
+    const limit = plan
+      ? ['nullable']
+      : ['required_if:audience,school', 'nullable'];
     return laravelValidate(this.db, body, {
       key: [
         'nullable',
@@ -524,10 +527,10 @@ export class CatalogueController {
       is_featured: ['nullable', 'boolean'],
       is_active: ['nullable', 'boolean'],
       sort_order: ['nullable', 'integer', 'min:0', 'max:9999'],
-      // not in legacy (2026-12-19): the ceilings of the institution form.
-      max_teachers: ['nullable', 'integer', 'min:1', 'max:100000'],
-      max_students: ['nullable', 'integer', 'min:1', 'max:1000000'],
-      max_branches: ['nullable', 'integer', 'min:1', 'max:1000'],
+      // not in legacy (2026-12-19): asked for when a school plan is added; the ceilings of the institution form.
+      max_teachers: [...limit, 'integer', 'min:1', 'max:100000'],
+      max_students: [...limit, 'integer', 'min:1', 'max:1000000'],
+      max_branches: [...limit, 'integer', 'min:1', 'max:1000'],
     });
   }
 
