@@ -296,12 +296,10 @@ export async function laravelValidate(
           }
           break;
         }
-        // security: not in legacy: the new-password policy (rules.ts PASSWORD_RE).
+        // security: not in legacy: the new-password policy (rules.ts PASSWORD_RE: 6+ characters since 2026-12-22).
         case 'password_strength':
           if (!PASSWORD_RE.test(scalar(value)))
-            fail(
-              `The ${label(field)} must contain an uppercase letter, a lowercase letter, a digit and a symbol.`,
-            );
+            fail(`The ${label(field)} field must be at least 6 characters.`);
           break;
         case 'boolean':
           if (![true, false, 0, 1, '0', '1'].includes(value as never)) {

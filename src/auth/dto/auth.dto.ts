@@ -12,7 +12,6 @@ import {
   CURRENT_PASSWORD_MAX,
   PASSWORD_MAX,
   PASSWORD_MIN,
-  PASSWORD_RE,
   PHONE_RE,
 } from '../../common/http/rules';
 
@@ -34,10 +33,6 @@ export class RegisterDto {
     message: `The password field must be at least ${PASSWORD_MIN} characters.`,
   })
   @MaxLength(PASSWORD_MAX)
-  @Matches(PASSWORD_RE, {
-    message:
-      'The password must contain an uppercase letter, a lowercase letter, a digit and a symbol.',
-  })
   password!: string;
   @IsString() @MaxLength(PASSWORD_MAX) password_confirmation!: string;
   @IsIn([Role.Student, Role.Teacher, Role.Parent]) role!: Role;

@@ -206,20 +206,13 @@ describe('School Admin accounts (e2e)', () => {
     expect((other.body as Envelope<AdminRow[]>).data).toEqual([]);
   });
 
-  it.each([
-    ['no uppercase', 'secret-123'],
-    ['no lowercase', 'SECRET-123'],
-    ['no digit', 'Secret-abc'],
-    ['no symbol', 'Secret123'],
-  ])('rejects a new password with %s (422)', async (_n, password) => {
-    const res = await http()
+  // 2026-12-22: simple passwords; only 6 or more characters.
+  it('accepts a simple 6-character password', async () => {
+    await http()
       .post(base(schoolA))
       .set(as('super'))
-      .send({ name: 'W', email: email('weak'), password })
-      .expect(422);
-    expect((res.body as Envelope).errors!.password).toEqual([
-      'The password must contain an uppercase letter, a lowercase letter, a digit and a symbol.',
-    ]);
+      .send({ name: 'S', email: email('simple'), password: 'simple' })
+      .expect(201);
   });
 
   it.each(['123456789', '12345678901'])(
@@ -245,7 +238,6 @@ describe('School Admin accounts (e2e)', () => {
     expect(errors.email).toEqual(['The email has already been taken.']);
     expect(errors.password).toEqual([
       'The password field must be at least 6 characters.',
-      'The password must contain an uppercase letter, a lowercase letter, a digit and a symbol.',
     ]);
     const dupPhone = await http()
       .post(base(schoolB))

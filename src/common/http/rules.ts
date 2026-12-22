@@ -18,16 +18,14 @@ export function normalizePhone(value: string): string {
 /** Passwords: legacy had a minimum only. bcrypt ignores everything past 72 bytes. */
 export const PASSWORD_MAX = 128;
 /**
- * A new password: 6+ characters, with an uppercase and a lowercase letter, a digit and a
- * symbol (`password_strength`). Not for signing in: existing passwords keep working.
+ * A new password: 6 or more characters, nothing else (owner, 2026-12-22: simple passwords;
+ * the uppercase / lowercase / digit / symbol rule was dropped). Not for signing in.
  */
 export const PASSWORD_MIN = 6;
-export const PASSWORD_RE =
-  /^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[^A-Za-z0-9]).+$/;
+export const PASSWORD_RE = /^[\s\S]{6,}$/;
 export const NEW_PASSWORD_RULES = [
   `min:${PASSWORD_MIN}`,
   `max:${PASSWORD_MAX}`,
-  'password_strength',
 ];
 /** The password a user types to sign in or confirm (existing accounts may hold longer ones). */
 export const CURRENT_PASSWORD_MAX = 255;
