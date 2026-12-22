@@ -976,8 +976,15 @@ export class AdminService {
   async deleteClass(
     admin: users,
     c: { id: bigint; school_id: bigint; branch_id?: bigint | null },
+    // not in legacy (2026-12-22): the institution admin may delete it with its records, once warned.
+    force = false,
   ) {
     guardSameSchool(admin, c);
+    if (force && (admin.role as Role) !== Role.Admin)
+      throw new ApiException(
+        'Only the institution admin can delete a class with its records.',
+        403,
+      );
     const [marks, work, notes] = await Promise.all([
       this.db.$count(attendance, eq(attendance.class_id, c.id)),
       this.db.$count(assignments, eq(assignments.class_id, c.id)),
@@ -988,13 +995,15 @@ export class AdminService {
       work && 'homework',
       notes && 'notes',
     ].filter(Boolean);
-    if (kept.length)
+    if (kept.length && !force)
       throw new ApiException(
         `This class has ${kept.join(' and ')} records, which would be lost. It can't be deleted.`,
         422,
         'class_in_use',
       );
+    // Attendance, homework (with its submissions) and notes go with it: ON DELETE CASCADE.
     await this.db.delete(classesTable).where(eq(classesTable.id, c.id));
+    return { attendance: marks, homework: work, notes };
   }
 
   async classDetail(admin: users, classId: bigint) {

@@ -561,21 +561,29 @@ export class AdminController {
     return ok(await this.admin.classGrades(user));
   }
 
-  /** not in legacy (2026-12-22): delete a class (section); 422 `class_in_use` with records. */
+  /**
+   * not in legacy (2026-12-22): delete a class (section); 422 `class_in_use` with records,
+   * unless the institution admin sends ?force=1 (its attendance, homework and notes go too).
+   */
   @Delete('classes/:class')
   async deleteClass(
     @CurrentUser() user: users,
     @Param('class') raw: string,
     @Client() client: ClientInfo,
+    @Query('force') force?: string,
   ) {
     const c = await this.findClass(raw);
-    await this.admin.deleteClass(user, c);
+    const lost = await this.admin.deleteClass(
+      user,
+      c,
+      force === '1' || force === 'true',
+    );
     await this.audit.log(
       user,
       client,
       'class.deleted',
       { type: 'App\\Models\\Klass', id: c.id },
-      { school_id: Number(c.school_id) },
+      { school_id: Number(c.school_id), ...lost },
     );
     return ok(null, 'Class deleted.');
   }

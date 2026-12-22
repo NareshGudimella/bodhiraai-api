@@ -209,9 +209,18 @@ describe('Delete classes, students and teachers (e2e)', () => {
       `/admin/classes/${used.body.data.id}`,
     ).expect(422);
     expect(refused.body.code).toBe('class_in_use');
-    await db
-      .delete(attendance)
-      .where(eq(attendance.class_id, BigInt(used.body.data.id)));
+    // The admin may still delete it with its records, when asked to (?force=1).
+    await api(
+      'delete',
+      'admin',
+      `/admin/classes/${used.body.data.id}?force=1`,
+    ).expect(200);
+    expect(
+      await db.$count(
+        attendance,
+        eq(attendance.class_id, BigInt(used.body.data.id)),
+      ),
+    ).toBe(0);
   });
 
   it('deletes a student with their class places; their account goes', async () => {
