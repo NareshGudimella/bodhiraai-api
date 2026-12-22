@@ -1,0 +1,1 @@
+ALTER TABLE "branches" ADD COLUMN IF NOT EXISTS "grades" jsonb;

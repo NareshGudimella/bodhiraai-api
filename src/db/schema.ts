@@ -522,6 +522,8 @@ export const branches = pgTable(
     city: citext('city'),
     state: citext('state'),
     status: citext('status').notNull().default('active'),
+    // not in legacy (2026-12-22): the grades this branch teaches; NULL = all of the institution's.
+    grades: jsonb('grades').$type<string[]>(),
     created_at: timestamp('created_at', { mode: 'date', precision: 0 }),
     updated_at: timestamp('updated_at', { mode: 'date', precision: 0 }),
   },

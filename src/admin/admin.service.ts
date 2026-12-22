@@ -47,6 +47,8 @@ import {
   lesson_progress,
   quiz_attempts,
   school_syllabus,
+  study_notes,
+  syllabi,
   branches as branchesTable,
   schools,
   subjects as subjectsTable,
@@ -59,6 +61,7 @@ import { NoticeMail } from '../mail/notice-mail.service';
 import { RosterService } from '../teacher/roster.service';
 import { signedFileUrl } from '../storage/file-url';
 import { analyticsInsights } from './analytics-insights';
+import { gradeOrder } from './branches.service';
 
 const MONTHS = [
   'Jan',
@@ -690,6 +693,31 @@ export class AdminService {
   }
 
   async createClass(admin: users, data: Record<string, unknown>) {
+    // not in legacy (2026-12-22): the grade must be one the institution's syllabus has and
+    // its branch teaches (only checked when there is a syllabus or a branch choice).
+    const grade = String(data.grade).trim();
+    {
+      const want = isBranchManager(admin)
+        ? admin.branch_id
+        : data.branch_id != null
+          ? BigInt(data.branch_id as string | number)
+          : null;
+      const { grades, branches } = await this.classGrades(admin);
+      const fromSyllabus = grades.filter((g) => g.from_syllabus);
+      const has = (list: string[]) =>
+        list.some((g) => g.toLowerCase() === grade.toLowerCase());
+      if (fromSyllabus.length && !has(fromSyllabus.map((g) => g.grade)))
+        throw ValidationFailed.field(
+          'grade',
+          `Grade ${grade} is not in your institution's syllabus. Ask the Bodhira team to add it.`,
+        );
+      const branch = want ? branches.find((b) => b.id === want) : undefined;
+      if (branch?.grades && !has(branch.grades))
+        throw ValidationFailed.field(
+          'grade',
+          `${branch.name} doesn't teach Grade ${grade}. Add the grade on the branch's page first.`,
+        );
+    }
     if (data.class_teacher_id != null) {
       await this.assertSchoolUser(
         admin,
@@ -737,7 +765,144 @@ export class AdminService {
         throw ValidationFailed.field('section', 'This class already exists.');
       throw e;
     });
-    return row;
+    // not in legacy (2026-12-22): the syllabus subjects of this grade come with the new section.
+    const linked = await this.linkSyllabusSubjects(admin, row.id, row.grade);
+    return Object.assign(row, { subjects_linked: linked });
+  }
+
+  /**
+   * not in legacy (2026-12-22): the grades classes can be made in. From the syllabuses
+   * the institution follows (with how many subjects each brings); none attached = 1–10.
+   * Also each branch's own choice of grades (null = all of them).
+   */
+  async classGrades(admin: users) {
+    const schoolId = admin.school_id ?? -1n;
+    const rows = await this.db
+      .select({
+        grade: syllabi.grade,
+        syllabus: syllabi.name,
+        subjects: sql<number>`(select count(*)::int from ${subjectsTable}
+          where ${subjectsTable.syllabus_id} = ${syllabi.id}
+            and ${subjectsTable.school_id} is null
+            and ${subjectsTable.is_active})`,
+      })
+      .from(school_syllabus)
+      .innerJoin(syllabi, eq(syllabi.id, school_syllabus.syllabus_id))
+      .where(
+        and(
+          eq(school_syllabus.school_id, schoolId),
+          eq(syllabi.is_active, true),
+        ),
+      );
+    const byGrade = new Map<
+      string,
+      {
+        grade: string;
+        syllabus: string;
+        subjects: number;
+        from_syllabus: boolean;
+      }
+    >();
+    for (const r of rows) {
+      const k = r.grade.toLowerCase();
+      const had = byGrade.get(k);
+      if (had) had.subjects += r.subjects;
+      else byGrade.set(k, { ...r, from_syllabus: true });
+    }
+    if (!byGrade.size)
+      for (let i = 1; i <= 10; i++)
+        byGrade.set(String(i), {
+          grade: String(i),
+          syllabus: '',
+          subjects: 0,
+          from_syllabus: false,
+        });
+    const branches = await this.db
+      .select({
+        id: branchesTable.id,
+        name: branchesTable.name,
+        grades: branchesTable.grades,
+      })
+      .from(branchesTable)
+      .where(eq(branchesTable.school_id, schoolId))
+      .orderBy(asc(branchesTable.name));
+    return {
+      grades: [...byGrade.values()].sort((x, y) =>
+        gradeOrder(x.grade, y.grade),
+      ),
+      branches,
+    };
+  }
+
+  /** Links the active syllabus subjects of `grade` (of the school's syllabuses) to a class. */
+  private async linkSyllabusSubjects(
+    admin: users,
+    classId: bigint,
+    grade: string,
+  ) {
+    if (!admin.school_id) return 0;
+    const list = await this.db
+      .select({ id: subjectsTable.id })
+      .from(subjectsTable)
+      .innerJoin(syllabi, eq(syllabi.id, subjectsTable.syllabus_id))
+      .innerJoin(
+        school_syllabus,
+        and(
+          eq(school_syllabus.syllabus_id, syllabi.id),
+          eq(school_syllabus.school_id, admin.school_id),
+        ),
+      )
+      .where(
+        and(
+          isNull(subjectsTable.school_id),
+          eq(subjectsTable.is_active, true),
+          eq(syllabi.is_active, true),
+          eq(syllabi.grade, grade),
+        ),
+      );
+    if (!list.length) return 0;
+    const now = new Date();
+    await this.db
+      .insert(class_subject)
+      .values(
+        list.map((x) => ({
+          class_id: classId,
+          subject_id: x.id,
+          created_at: now,
+          updated_at: now,
+        })),
+      )
+      .onConflictDoNothing();
+    return list.length;
+  }
+
+  /**
+   * not in legacy (2026-12-22): deletes a class (a section). Its students stay in the
+   * institution and only leave the class; its subject links go too. Refused while it
+   * has attendance, homework or notes, which would be lost with it.
+   */
+  async deleteClass(
+    admin: users,
+    c: { id: bigint; school_id: bigint; branch_id?: bigint | null },
+  ) {
+    guardSameSchool(admin, c);
+    const [marks, work, notes] = await Promise.all([
+      this.db.$count(attendance, eq(attendance.class_id, c.id)),
+      this.db.$count(assignments, eq(assignments.class_id, c.id)),
+      this.db.$count(study_notes, eq(study_notes.class_id, c.id)),
+    ]);
+    const kept = [
+      marks && 'attendance',
+      work && 'homework',
+      notes && 'notes',
+    ].filter(Boolean);
+    if (kept.length)
+      throw new ApiException(
+        `This class has ${kept.join(' and ')} records, which would be lost. It can't be deleted.`,
+        422,
+        'class_in_use',
+      );
+    await this.db.delete(classesTable).where(eq(classesTable.id, c.id));
   }
 
   async classDetail(admin: users, classId: bigint) {

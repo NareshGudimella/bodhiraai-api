@@ -20,7 +20,29 @@ export const BRANCH_RULES = {
   address: ['nullable', 'string', 'max:255'],
   city: ['nullable', 'string', 'max:80'],
   state: ['nullable', 'string', 'max:80'],
+  // not in legacy (2026-12-22): the grades the branch teaches; empty or absent = all.
+  grades: ['nullable', 'array', 'max:20'],
+  'grades.*': ['string', 'max:10'],
 };
+
+/** The grades as stored: trimmed, unique, in school order; none = NULL (all grades). */
+export function branchGrades(v: unknown): string[] | null | undefined {
+  if (v === undefined) return undefined;
+  if (!Array.isArray(v)) return null;
+  const list = [
+    ...new Set(
+      v
+        .filter((g): g is string => typeof g === 'string')
+        .map((g) => g.trim())
+        .filter(Boolean),
+    ),
+  ].sort(gradeOrder);
+  return list.length ? list : null;
+}
+
+/** Grades 1, 2 … 10 by number, then anything else (LKG, UKG) by name. */
+export const gradeOrder = (x: string, y: string) =>
+  (Number(x) || 99) - (Number(y) || 99) || x.localeCompare(y);
 
 type WithCounts = branches & {
   users_count?: number;
@@ -40,6 +62,7 @@ export const branchResource = (b: WithCounts) => ({
   city: b.city,
   state: b.state,
   status: b.status,
+  grades: b.grades ?? null, // not in legacy (2026-12-22)
   users_count: b.users_count ?? undefined,
   classes_count: b.classes_count ?? undefined,
   // not in legacy (2026-11-29): the branch's people by role (list only).
@@ -200,6 +223,7 @@ export class BranchesService {
           address: s('address'),
           city: s('city'),
           state: s('state'),
+          grades: branchGrades(data.grades) ?? null,
           status: 'active',
           created_at: now,
           updated_at: now,
@@ -220,6 +244,8 @@ export class BranchesService {
         address: s('address'),
         city: s('city'),
         state: s('state'),
+        // Kept when the request leaves it out (an older client).
+        ...(data.grades !== undefined && { grades: branchGrades(data.grades) }),
         updated_at: new Date(),
       })
       .where(eq(branchesTable.id, branch.id))

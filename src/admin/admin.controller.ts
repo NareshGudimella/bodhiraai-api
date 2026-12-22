@@ -519,9 +519,41 @@ export class AdminController {
     });
     const c = await this.admin.createClass(user, data);
     return ok(
-      { id: c.id, slug: c.slug, branch_id: c.branch_id },
-      'Class created.',
+      {
+        id: c.id,
+        slug: c.slug,
+        branch_id: c.branch_id,
+        subjects_linked: c.subjects_linked, // not in legacy (2026-12-22)
+      },
+      c.subjects_linked
+        ? `Class created with ${c.subjects_linked} subjects from the syllabus.`
+        : 'Class created.',
     );
+  }
+
+  /** not in legacy (2026-12-22): the grades classes can be made in, and each branch's grades. */
+  @Get('class-grades')
+  async classGrades(@CurrentUser() user: users) {
+    return ok(await this.admin.classGrades(user));
+  }
+
+  /** not in legacy (2026-12-22): delete a class (section); 422 `class_in_use` with records. */
+  @Delete('classes/:class')
+  async deleteClass(
+    @CurrentUser() user: users,
+    @Param('class') raw: string,
+    @Client() client: ClientInfo,
+  ) {
+    const c = await this.findClass(raw);
+    await this.admin.deleteClass(user, c);
+    await this.audit.log(
+      user,
+      client,
+      'class.deleted',
+      { type: 'App\\Models\\Klass', id: c.id },
+      { school_id: Number(c.school_id) },
+    );
+    return ok(null, 'Class deleted.');
   }
 
   @Get('classes/:class')
