@@ -6,7 +6,7 @@ import { RateLimit } from '../common/decorators/rate-limit';
 import { ok } from '../common/http/api-response';
 import { ApiException } from '../common/http/api.exception';
 import { modelNotFound, routeId } from '../common/http/laravel';
-import { Role } from '../common/roles';
+import { Role, RoleGroups } from '../common/roles';
 import { DB, type Db } from '../db/db';
 import {
   class_subject,
@@ -54,7 +54,9 @@ const CANT_PLAY = "You can't play this lesson.";
  *  - not in legacy (2026-11-01): school admins, for published lessons of a
  *    subject in a curriculum their school uses or of their school's own
  *    (AdminContentService.mayWatch); watermarked with their name and email.
- *  - Everyone else (super admins, parents, …): 403.
+ *  - not in legacy (2026-12-22, owner): the content library's editors (super admins and
+ *    content managers) preview any lesson, watermarked with their name and email like everyone.
+ *  - Everyone else (parents, …): 403.
  *
  * 404 when the lesson doesn't exist or has no video; 409 `video_processing`
  * while an upload is being transcoded and `video_failed` when that gave up
@@ -104,7 +106,7 @@ export class LessonPlaybackController {
           user.role === (Role.Admin as string) ||
             user.role === (Role.BranchManager as string)
           ? await this.adminMayWatch(user, lesson, subject)
-          : false;
+          : (RoleGroups.content as readonly string[]).includes(user.role);
     if (!allowed) throw new ApiException(CANT_PLAY, 403);
 
     // not in legacy: an upload the worker is still transcoding, or gave up on.

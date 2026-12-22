@@ -680,9 +680,16 @@ describe('Protected media (e2e)', () => {
       expect(res.body.data.watermark).toContain(`${u.admin.email} · ID `);
     });
 
-    it('refuses super admins and parents', async () => {
-      for (const who of ['super', 'parent'])
-        expect((await play(who, videoLesson).expect(403)).body).toEqual(cant);
+    // not in legacy (2026-12-22, owner): the content library previews lessons.
+    it('lets a super admin preview any lesson, watermarked with the email', async () => {
+      const res = await play('super', videoLesson).expect(200);
+      expect(res.body.data.watermark).toContain(`${u.super.email} · ID `);
+    });
+
+    it('refuses parents', async () => {
+      expect((await play('parent', videoLesson).expect(403)).body).toEqual(
+        cant,
+      );
     });
 
     it('answers 404 for a lesson without a video or a missing lesson', async () => {

@@ -19,6 +19,9 @@ type LessonLike = {
 };
 
 const filled = (v: string | null | undefined) => !!v && v.trim() !== '';
+/** not in legacy (2026-12-22): a file of the legacy app (/media/…, /cloud/…), never moved to the new one. */
+const legacyFile = (v: string | null | undefined) =>
+  !!v && /^\/(media|cloud)\//.test(v.trim());
 export const wordCount = (s: string | null | undefined) =>
   s ? s.trim().split(/\s+/).filter(Boolean).length : 0;
 
@@ -32,11 +35,15 @@ export function lessonMissing(l: LessonLike): string[] {
       out.push('Upload the video again (processing failed)');
     else if (!filled(l.video_hls_path) && !filled(l.content_url))
       out.push('Upload a video or add a video link');
+    else if (!filled(l.video_hls_path) && legacyFile(l.content_url))
+      out.push("Upload the video again (the old website's file wasn't moved)");
     if (l.video_status !== 'processing' && !(l.duration_sec > 0))
       out.push('Set the video length');
     if (!filled(l.thumbnail)) out.push('Add a thumbnail');
   } else if (l.type === 'pdf') {
     if (!filled(l.content_url)) out.push('Upload the PDF or add a link');
+    else if (legacyFile(l.content_url))
+      out.push("Upload the PDF again (the old website's file wasn't moved)");
   } else if (wordCount(l.content_body) < TEXT_MIN_WORDS) {
     out.push(`Write at least ${TEXT_MIN_WORDS} words of lesson text`);
   }

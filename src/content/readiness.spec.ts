@@ -38,6 +38,24 @@ describe('publish readiness', () => {
       'Add a thumbnail',
     ]);
   });
+  // not in legacy (2026-12-22): legacy-app files were never moved to the new app.
+  it("flags a video or PDF still pointing at the old website's files", () => {
+    const old = '/media/lessons/demo/lesson-demo.mp4';
+    expect(
+      lessonMissing({ ...video, video_hls_path: null, content_url: old }),
+    ).toEqual(["Upload the video again (the old website's file wasn't moved)"]);
+    expect(lessonMissing({ ...video, content_url: old })).toEqual([]);
+    expect(
+      lessonMissing({
+        ...video,
+        video_hls_path: null,
+        content_url: 'https://cdn.example.test/v.mp4',
+      }),
+    ).toEqual([]);
+    expect(
+      lessonMissing({ ...video, type: 'pdf', content_url: '/cloud/a.pdf' }),
+    ).toEqual(["Upload the PDF again (the old website's file wasn't moved)"]);
+  });
   it('needs a file for a PDF and 50 words for text', () => {
     expect(
       lessonMissing({
