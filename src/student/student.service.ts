@@ -31,6 +31,7 @@ import {
   assignments,
   chapters,
   class_student,
+  classes as classesTable,
   lesson_progress,
   lessons as lessonsTable,
   questions,
@@ -228,12 +229,39 @@ export class StudentService {
   }
 
   /** `allGrades` (not in legacy, 2026-11-29): every grade the student's school and syllabuses cover. */
+  /**
+   * not in legacy (2026-12-22): the grades a student studies: the one on their profile and
+   * those of the classes they are in (a student in class 10-A studies Grade 10 even when
+   * their profile says otherwise). Empty = no grade known (every grade opens).
+   */
+  async gradesOf(student: users): Promise<string[]> {
+    const rows = await this.db
+      .select({ grade: classesTable.grade })
+      .from(class_student)
+      .innerJoin(classesTable, eq(classesTable.id, class_student.class_id))
+      .where(eq(class_student.student_id, student.id));
+    const all = [student.grade, ...rows.map((r) => r.grade)]
+      .filter((g): g is string => !!g && g.trim() !== '')
+      .map((g) => g.trim());
+    return [...new Map(all.map((g) => [g.toLowerCase(), g])).values()];
+  }
+
+  /** Whether a subject's grade is one the student studies (no grade on either side: yes). */
+  static gradeOpen(grades: string[], subjectGrade: string | null) {
+    return (
+      !grades.length ||
+      subjectGrade === null ||
+      grades.some((g) => g.toLowerCase() === subjectGrade.toLowerCase())
+    );
+  }
+
   async subjectsForStudent(
     student: users,
     allGrades = false,
   ): Promise<subjects[]> {
     const syllabusIds = await this.syllabusIdsFor(student);
     const schoolId = await schoolOf(this.db, student);
+    const grades = allGrades ? [] : await this.gradesOf(student);
 
     const visible: SQL[] = [];
     if (schoolId) visible.push(eq(subjectsTable.school_id, schoolId));
@@ -246,9 +274,9 @@ export class StudentService {
       where: and(
         eq(subjectsTable.is_active, true),
         or(...visible),
-        student.grade && !allGrades
+        grades.length
           ? or(
-              eq(subjectsTable.grade, student.grade),
+              inArray(subjectsTable.grade, grades),
               isNull(subjectsTable.grade),
             )
           : undefined,
@@ -280,7 +308,9 @@ export class StudentService {
     if (subject.school_id && schoolId && subject.school_id !== schoolId) {
       throw new ApiException('Subject not available for your school.', 403);
     }
-    if (subject.grade && student.grade && subject.grade !== student.grade) {
+    if (
+      !StudentService.gradeOpen(await this.gradesOf(student), subject.grade)
+    ) {
       throw new ApiException('Subject not for your grade.', 403);
     }
     // security: not in legacy — the subject must be one the student's subject list

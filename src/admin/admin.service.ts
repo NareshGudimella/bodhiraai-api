@@ -1111,6 +1111,22 @@ export class AdminService {
         target: [class_student.class_id, class_student.student_id],
         set: { roll_no: rollNo, updated_at: now },
       });
+    // not in legacy (2026-12-22): the student's grade follows the class, so the class's
+    // subjects open for them (a wrong grade on the profile, e.g. the section "A", locked them).
+    const cls = await this.db.query.classes.findFirst({
+      where: eq(classesTable.id, classSchool.id),
+      columns: { grade: true },
+    });
+    if (cls)
+      await this.db
+        .update(usersTable)
+        .set({ grade: cls.grade, updated_at: now })
+        .where(
+          and(
+            eq(usersTable.id, studentId),
+            or(isNull(usersTable.grade), ne(usersTable.grade, cls.grade)),
+          ),
+        );
   }
 
   async unenrol(

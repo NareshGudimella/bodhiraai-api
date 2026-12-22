@@ -169,6 +169,7 @@ export class StudentController {
     // syllabuses cover (opening one was already allowed), each with its syllabus and year.
     const all = grades === 'all';
     const rows = await this.service.subjectsWithChapterCounts(user, all);
+    const mine = all ? await this.service.gradesOf(user) : [];
     const syllabusIds = [
       ...new Set(
         rows
@@ -207,10 +208,8 @@ export class StudentController {
           syllabus: r.subject.syllabus_id
             ? (syllabi.get(r.subject.syllabus_id) ?? null)
             : null,
-          own_grade:
-            !user.grade ||
-            r.subject.grade === null ||
-            r.subject.grade === user.grade,
+          // 2026-12-22: the profile's grade or a class's the student is in.
+          own_grade: StudentService.gradeOpen(mine, r.subject.grade),
         }),
       })),
     );
