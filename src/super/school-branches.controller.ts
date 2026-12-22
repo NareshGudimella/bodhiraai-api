@@ -14,6 +14,7 @@ import { Client, type ClientInfo } from '../common/decorators/client.decorator';
 import { AuditService } from '../cms/audit.service';
 import { NoticeMail } from '../mail/notice-mail.service';
 import { ok } from '../common/http/api-response';
+import { ApiException } from '../common/http/api.exception';
 import { laravelValidate } from '../common/http/laravel-validator';
 import { Role, RoleGroups } from '../common/roles';
 import { DB, type Db } from '../db/db';
@@ -52,28 +53,19 @@ export class SchoolBranchesController {
     });
   }
 
-  /** not in legacy (2026-12-05): only the Super Admin creates and deletes branches. */
+  /**
+   * not in legacy (2026-12-22): branches are added by the institution's admin
+   * (POST /admin/branches). The Super Admin still edits, switches off, deletes
+   * them and sets the limit.
+   */
   @Roles(Role.SuperAdmin)
   @Post()
-  async create(
-    @CurrentUser() user: users,
-    @Client() client: ClientInfo,
-    @Param('school') raw: string,
-    @Body() body: unknown,
-  ) {
-    const school = await this.sup.findSchool(raw, user);
-    const data = await laravelValidate(this.db, body, BRANCH_RULES);
-    const b = await this.branches.create(school, data);
-    // not in legacy (2026-12-06): branch create/delete are audited.
-    await this.audit.log(
-      user,
-      client,
-      'branch.created',
-      { type: BRANCH_MODEL, id: b.id },
-      { school_id: Number(school.id), name: b.name },
+  create() {
+    throw new ApiException(
+      "Branches are added by the institution's admin. You can still edit, switch off or delete them, and change the branch limit.",
+      403,
+      'institution_only',
     );
-    void this.notices.branchCreated(school, b); // not in legacy (2026-12-19)
-    return ok(branchResource(b), 'Branch created.');
   }
 
   @Get(':branch')

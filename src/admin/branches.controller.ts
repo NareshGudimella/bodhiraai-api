@@ -4,6 +4,7 @@ import { Client, type ClientInfo } from '../common/decorators/client.decorator';
 import { RateLimit } from '../common/decorators/rate-limit';
 import { ApiException } from '../common/http/api.exception';
 import { issueImpersonation } from '../super/impersonation.controller';
+import { NoticeMail } from '../mail/notice-mail.service';
 import { adminLoginAsEnabled } from './login-as';
 import {
   Body,
@@ -45,6 +46,7 @@ export class BranchesController {
     @Inject(DB) private readonly db: Db,
     private readonly tokens: TokenService,
     private readonly audit: AuditService,
+    private readonly notices: NoticeMail,
   ) {}
 
   private async school(admin: users) {
@@ -80,10 +82,28 @@ export class BranchesController {
     });
   }
 
-  /** not in legacy (2026-12-05): only the Super Admin creates branches (POST /super/schools/:school/branches). */
+  /**
+   * not in legacy (2026-12-22): branches are added by the institution's own admin
+   * (the Super Admin no longer can). The plan's max_branches still applies.
+   */
   @Post()
-  create() {
-    throw superOnly('New branches are added by Bodhira. Contact support.');
+  async create(
+    @CurrentUser() admin: users,
+    @Client() client: ClientInfo,
+    @Body() body: unknown,
+  ) {
+    const school = await this.school(admin);
+    const data = await laravelValidate(this.db, body, BRANCH_RULES);
+    const b = await this.branches.create(school, data);
+    await this.audit.log(
+      admin,
+      client,
+      'branch.created',
+      { type: 'App\\Models\\Branch', id: b.id },
+      { school_id: Number(school.id), name: b.name },
+    );
+    void this.notices.branchCreated(school, b);
+    return ok(branchResource(b), 'Branch created.');
   }
 
   /**

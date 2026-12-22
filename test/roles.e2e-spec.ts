@@ -644,20 +644,26 @@ describe('Roles, institutions and branches (e2e)', () => {
       await mkUser('foreignAdmin', 'admin', foreign.id);
     });
 
-    // not in legacy (2026-12-05): only the Super Admin creates and deletes branches.
-    it('enforces max_branches for the Super Admin (422 above) and not for Direct', async () => {
+    // not in legacy (2026-12-22): the institution admin creates branches; the Super Admin
+    // can't, but still edits, switches off, deletes them and sets the limit.
+    it('enforces max_branches for the institution admin (422 above) and not for Direct', async () => {
       const sb = `/super/schools/${school.id}/branches`;
-      await post('inst', '/admin/branches', { name: 'North' }).expect(403);
-      const first = await post('super', sb, {
+      const refused = await post('super', sb, { name: 'North' }).expect(403);
+      expect(refused.body.code).toBe('institution_only');
+      const first = await post('inst', '/admin/branches', {
         name: 'North',
         code: 'N',
       }).expect(201);
       b1 = idOf(first.body);
-      const second = await post('super', sb, { name: 'South' }).expect(201);
+      const second = await post('inst', '/admin/branches', {
+        name: 'South',
+      }).expect(201);
       b2 = idOf(second.body);
-      const third = await post('super', sb, { name: 'East' }).expect(422);
+      const third = await post('inst', '/admin/branches', {
+        name: 'East',
+      }).expect(422);
       expect(third.body.errors.name[0]).toMatch(/Branch limit reached \(2\)/);
-      await post('super', sb, { name: 'north' }).expect(422); // duplicate (citext)
+      await post('inst', '/admin/branches', { name: 'north' }).expect(422); // duplicate (citext)
 
       const list = await get('inst', '/admin/branches').expect(200);
       expect(list.body.data.max_branches).toBe(2);
@@ -674,10 +680,7 @@ describe('Roles, institutions and branches (e2e)', () => {
         'classes',
       ]);
 
-      // Super, accounts and sales (own) manage them too; raising the cap allows one more.
-      await post('super', `/super/schools/${school.id}/branches`, {
-        name: 'East',
-      }).expect(422);
+      // Accounts raises the cap, which allows the admin one more.
       await patch('accounts', `/super/schools/${school.id}`, {
         name: school.name,
         max_branches: 3,
@@ -685,7 +688,7 @@ describe('Roles, institutions and branches (e2e)', () => {
       await post('accounts', `/super/schools/${school.id}/branches`, {
         name: 'East',
       }).expect(403);
-      const east = await post('super', `/super/schools/${school.id}/branches`, {
+      const east = await post('inst', '/admin/branches', {
         name: 'East',
       }).expect(201);
       await get('sales', `/super/schools/${school.id}/branches`).expect(404); // not created by sales
@@ -701,7 +704,8 @@ describe('Roles, institutions and branches (e2e)', () => {
       const direct = await db.query.schools.findFirst({
         where: eq(schools.is_direct, true),
       });
-      const res = await post('super', `/super/schools/${direct!.id}/branches`, {
+      await mkUser('directAdmin', 'admin', direct!.id);
+      const res = await post('directAdmin', '/admin/branches', {
         name: 'Nope',
       }).expect(422);
       expect(res.body.code).toBe('direct_school');

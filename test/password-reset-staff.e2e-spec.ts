@@ -193,12 +193,15 @@ describe('Branch creation and staff password resets (e2e)', () => {
 
   describe('branches', () => {
     const body = (n: string) => ({ name: `PR new ${n} ${tag}` });
-    it('an institution admin cannot create or delete a branch', async () => {
-      const post = await http()
+    // not in legacy (2026-12-22): the institution admin creates branches; the Super Admin
+    // can't, but still deletes them.
+    it('an institution admin cannot delete a branch, and creating keeps to the plan', async () => {
+      // School A already holds its 2 of 2.
+      const full = await http()
         .post('/api/v1/admin/branches')
         .set(as('admin'))
         .send(body('x'));
-      expect(post.status).toBe(403);
+      expect(full.status).toBe(422);
       const list = await http().get('/api/v1/admin/branches').set(as('admin'));
       expect(list.status).toBe(200);
       const first = (list.body as { data: { branches: { id: number }[] } }).data
@@ -215,7 +218,7 @@ describe('Branch creation and staff password resets (e2e)', () => {
       expect(patch.status).toBe(200);
     });
 
-    it('a branch manager and sales cannot create either', async () => {
+    it('a branch manager, sales and the super admin cannot create', async () => {
       expect(
         (
           await http()
@@ -232,25 +235,25 @@ describe('Branch creation and staff password resets (e2e)', () => {
             .send(body('z'))
         ).status,
       ).toBe(403);
-    });
-
-    it('the super admin creates for a school and the plan limit holds', async () => {
-      const ok = await http()
+      const sup = await http()
         .post(`/api/v1/super/schools/${other.id}/branches`)
         .set(as('super'))
+        .send(body('s'));
+      expect(sup.status).toBe(403);
+      expect((sup.body as { code: string }).code).toBe('institution_only');
+    });
+
+    it('the institution admin creates, the plan limit holds, the super admin deletes', async () => {
+      const ok = await http()
+        .post('/api/v1/admin/branches')
+        .set(as('adminB'))
         .send(body('one'));
       expect(ok.status).toBe(201);
       const over = await http()
-        .post(`/api/v1/super/schools/${other.id}/branches`)
-        .set(as('super'))
+        .post('/api/v1/admin/branches')
+        .set(as('adminB'))
         .send(body('two'));
       expect(over.status).toBe(422);
-      // School A already holds its 2 of 2.
-      const full = await http()
-        .post(`/api/v1/super/schools/${school.id}/branches`)
-        .set(as('super'))
-        .send(body('three'));
-      expect(full.status).toBe(422);
       const id = (ok.body as { data: { id: number } }).data.id;
       expect(
         (
@@ -268,18 +271,19 @@ describe('Branch creation and staff password resets (e2e)', () => {
       ).toBe(200);
       // not in legacy (2026-12-06): both are audited.
       const logged = await db
-        .select({ action: audit_logs.action })
+        .select({ action: audit_logs.action, user_id: audit_logs.user_id })
         .from(audit_logs)
         .where(
           and(
-            eq(audit_logs.user_id, ids.super),
             eq(audit_logs.subject_id, BigInt(id)),
             like(audit_logs.action, 'branch.%'),
           ),
         );
-      expect(logged.map((r) => r.action).sort()).toEqual([
-        'branch.created',
-        'branch.deleted',
+      expect(
+        logged.map((r) => `${r.action}:${String(r.user_id)}`).sort(),
+      ).toEqual([
+        `branch.created:${String(ids.adminB)}`,
+        `branch.deleted:${String(ids.super)}`,
       ]);
     });
   });
