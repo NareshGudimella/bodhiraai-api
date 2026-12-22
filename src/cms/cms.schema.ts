@@ -255,6 +255,13 @@ export const SETTINGS_SCHEMA: Record<
         type: 'boolean',
         default: true,
       },
+      // not in legacy (2026-12-22, owner): D&B's own live seal, floating in the corner of every page.
+      {
+        key: 'floating_seal',
+        label: "Show D&B's live seal floating in the bottom-right corner",
+        type: 'boolean',
+        default: true,
+      },
       {
         key: 'profile_url',
         label: 'D-U-N-S® profile link (from D&B)',
