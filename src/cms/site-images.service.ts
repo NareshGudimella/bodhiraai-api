@@ -14,6 +14,15 @@ const BANNER_REC: Record<string, string> = {
   mobile: 'Recommended 1080×1920 px (9:16). Shown on phones.',
 };
 
+// not in legacy (2026-12-22): sizes for the new homepage design's photos, shown on upload.
+const NEW_HOME_REC: Record<string, string> = {
+  book: 'Recommended 900×1200 px (3:4, portrait). Shown as a page of the opening book.',
+  role: 'Recommended 1600×1200 px (4:3). Keep faces near the centre: the photo is cropped to fit.',
+  stage: 'Recommended 1200×1500 px (4:5, portrait).',
+  wide: 'Recommended 2000×1400 px. Shown darkened behind the form, so any calm photo works.',
+  blog: 'Recommended 1600×1000 px (8:5). Used when a blog post has no cover image.',
+};
+
 /**
  * Curated "main images" of the public site (legacy SiteImageController::MAIN).
  * Content managers may replace only these.
@@ -77,6 +86,39 @@ export const MAIN_IMAGES: Record<
     path: `assets/img/home/${file}`,
     label,
     rec: BANNER_REC[/-(desktop|mobile)\./.exec(file)?.[1] ?? ''], // undefined (omitted) for other images
+  })),
+  // not in legacy (2026-12-22): the redesigned homepage (Settings → Home page → "Use the new homepage design"),
+  // one file per place on the page (bodhiraai-ui public/assets/img/home-new/), so each is replaced on its own.
+  'Homepage (new design)': [
+    ['book-watch.jpg', 'Book page: "Watch"', 'book'],
+    ['book-ask.jpg', 'Book page: "Ask"', 'book'],
+    ['book-practise.jpg', 'Book page: "Practise"', 'book'],
+    ['book-teach.jpg', 'Book page: "Teach"', 'book'],
+    ['book-home.jpg', 'Book page: "Stay close"', 'book'],
+    ['role-students.jpg', 'Who it is for: Students', 'role'],
+    ['role-teachers.jpg', 'Who it is for: Teachers', 'role'],
+    ['role-parents.jpg', 'Who it is for: Parents', 'role'],
+    ['role-leaders.jpg', 'Who it is for: School leaders', 'role'],
+    ['stage-primary.jpg', 'Class stages: Primary (Class 1 to 5)', 'stage'],
+    ['stage-middle.jpg', 'Class stages: Middle (Class 6 to 8)', 'stage'],
+    [
+      'stage-secondary.jpg',
+      'Class stages: Secondary (Class 9 and 10)',
+      'stage',
+    ],
+    [
+      'stage-senior.jpg',
+      'Class stages: Senior secondary (Class 11 and 12)',
+      'stage',
+    ],
+    ['cta-campus.jpg', '"Bring Bodhira.ai to your school" background', 'wide'],
+    ['blog-1.jpg', 'Blog card fallback 1', 'blog'],
+    ['blog-2.jpg', 'Blog card fallback 2', 'blog'],
+    ['blog-3.jpg', 'Blog card fallback 3', 'blog'],
+  ].map(([file, label, shape]) => ({
+    path: `assets/img/home-new/${file}`,
+    label,
+    rec: NEW_HOME_REC[shape],
   })),
   Hero: [
     {
