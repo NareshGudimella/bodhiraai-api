@@ -145,7 +145,17 @@ export const SETTINGS_SCHEMA: Record<
   home: {
     label: 'Home page',
     icon: 'fa-circle-play',
-    fields: [{ key: 'video_url', label: 'Homepage video URL', type: 'text' }],
+    fields: [
+      { key: 'video_url', label: 'Homepage video URL', type: 'text' },
+      // not in legacy (2026-12-22): the redesigned homepage at /; off = the original one.
+      {
+        key: 'new_design',
+        label:
+          'Use the new homepage design (turn off to go back to the original)',
+        type: 'boolean',
+        default: false,
+      },
+    ],
   },
   // not in legacy (2026-12-06): the transactional emails legacy never sent; all on until saved here.
   emails: {

@@ -152,6 +152,18 @@ export class SiteController {
     });
   }
 
+  /** not in legacy (2026-12-22): which homepage design the web shows at / (Web Studio → Settings → Home page). */
+  @Get('home-design')
+  async homeDesign() {
+    const v = (await this.settings.all())['home.new_design'];
+    const on =
+      v === true ||
+      (typeof v === 'string' &&
+        ['1', 'true', 'on', 'yes'].includes(v.toLowerCase())) ||
+      v === 1;
+    return ok({ design: on ? 'new' : 'classic' });
+  }
+
   /** The active team, testimonials, features and services, in sort order (the marketing pages' inline queries). */
   @Get('collections')
   async collections() {
