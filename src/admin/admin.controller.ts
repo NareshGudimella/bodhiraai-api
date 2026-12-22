@@ -483,6 +483,30 @@ export class AdminController {
     return ok({ status: u.status }, 'User status toggled.');
   }
 
+  /** not in legacy (2026-12-22): delete a student or teacher; 422 `user_in_use` when refused. */
+  @Delete('users/:user')
+  @Roles(Role.Admin, Role.BranchManager)
+  async deleteUser(
+    @CurrentUser() user: users,
+    @Param('user') raw: string,
+    @Client() client: ClientInfo,
+  ) {
+    const target = await this.findUser(raw);
+    await this.admin.deleteUser(user, target);
+    await this.audit.log(
+      user,
+      client,
+      'user.deleted',
+      { type: USER_MODEL, id: target.id },
+      {
+        name: target.name,
+        role: target.role,
+        school_id: Number(target.school_id),
+      },
+    );
+    return ok(null, `${target.name} deleted.`);
+  }
+
   @Get('classes')
   async classes(@CurrentUser() user: users) {
     const rows = await this.admin.classes(user);

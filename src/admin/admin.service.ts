@@ -49,6 +49,12 @@ import {
   school_syllabus,
   study_notes,
   syllabi,
+  live_classes,
+  notifications,
+  personal_access_tokens,
+  sessions,
+  subscriptions,
+  video_sessions,
   branches as branchesTable,
   schools,
   subjects as subjectsTable,
@@ -635,6 +641,92 @@ export class AdminService {
       await this.tokens.revokeVideoSessions(user.id);
     }
     return row;
+  }
+
+  /**
+   * not in legacy (2026-12-22): deletes a student or a teacher for good, with their own
+   * records (a student's marks, attendance, progress; class places go too). A teacher who
+   * set homework or hosts live classes is refused: deleting them would delete those for
+   * the students. Their sign-ins, sessions and notifications go too. Parents stay.
+   */
+  async deleteUser(admin: users, user: users) {
+    await guardSameSchoolUser(this.db, admin, user);
+    this.guardManageable(admin, user);
+    if (user.id === admin.id)
+      throw new ApiException(
+        "You can't delete your own account.",
+        422,
+        'user_in_use',
+      );
+    const role = user.role as Role;
+    if (role !== Role.Student && role !== Role.Teacher)
+      throw new ApiException(
+        'Only students and teachers can be deleted. Switch this account off instead.',
+        422,
+        'user_in_use',
+      );
+    if (role === Role.Teacher) {
+      const [work, live] = await Promise.all([
+        this.db.$count(assignments, eq(assignments.teacher_id, user.id)),
+        this.db.$count(live_classes, eq(live_classes.host_id, user.id)),
+      ]);
+      const kept = [
+        work && `${work} homework`,
+        live && `${live} live ${live === 1 ? 'class' : 'classes'}`,
+      ].filter(Boolean);
+      if (kept.length)
+        throw new ApiException(
+          `${user.name} set ${kept.join(' and ')}, which students would lose. Switch the teacher off instead.`,
+          422,
+          'user_in_use',
+        );
+    }
+    const MORPH = 'App\\Models\\User';
+    try {
+      await this.db.transaction(async (tx) => {
+        await tx
+          .delete(personal_access_tokens)
+          .where(
+            and(
+              eq(personal_access_tokens.tokenable_type, MORPH),
+              eq(personal_access_tokens.tokenable_id, user.id),
+            ),
+          );
+        await tx
+          .delete(subscriptions)
+          .where(
+            and(
+              eq(subscriptions.subscribable_type, MORPH),
+              eq(subscriptions.subscribable_id, user.id),
+            ),
+          );
+        await tx
+          .delete(notifications)
+          .where(
+            and(
+              eq(notifications.notifiable_type, MORPH),
+              eq(notifications.notifiable_id, user.id),
+            ),
+          );
+        await tx.delete(sessions).where(eq(sessions.user_id, user.id));
+        await tx
+          .delete(video_sessions)
+          .where(eq(video_sessions.user_id, user.id));
+        await tx.delete(usersTable).where(eq(usersTable.id, user.id));
+      });
+    } catch (e) {
+      // Something still points at the account: keep it and say so, not a 500.
+      if (
+        (e as { code?: string })?.code === '23503' ||
+        (e as { cause?: { code?: string } })?.cause?.code === '23503'
+      )
+        throw new ApiException(
+          `${user.name} is still linked to other records. Switch the account off instead.`,
+          422,
+          'user_in_use',
+        );
+      throw e;
+    }
   }
 
   classes(admin: users) {
